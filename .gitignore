@@ -20,3 +20,5 @@ muse-tui/dist/
 .idea/
 .vscode/
 .DS_Store
+/target/
+**/target/
