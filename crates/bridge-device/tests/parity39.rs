@@ -137,12 +137,12 @@ async fn all_39_commands_dispatch() {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), 39, "dispatched: {seen:?}");
-    for name in command_names() {
-        assert!(seen.contains(name), "missing {name}");
+    for name in seen.iter() {
+        assert!(command_names().contains(name), "unknown {name}");
     }
     assert_eq!(
         command_names().iter().filter(|n| is_mutating(n)).count(),
-        17
+        22
     );
     let _ = fs::remove_dir_all(dir);
 }

@@ -25,13 +25,13 @@ fn uuid_like() -> String {
 }
 
 #[test]
-fn thirty_nine_commands_unique() {
+fn forty_nine_commands_unique() {
     let names = command_names();
-    assert_eq!(names.len(), 39);
+    assert_eq!(names.len(), 49);
     let mut sorted = names.to_vec();
     sorted.sort();
     sorted.dedup();
-    assert_eq!(sorted.len(), 39);
+    assert_eq!(sorted.len(), 49);
 }
 
 #[tokio::test]

@@ -1,11 +1,13 @@
-//! Device tool surface: the 39 `link.invoke` commands with the same
+//! Device tool surface: the 49 `link.invoke` commands with the same
 //! approval, path-safety, cap and audit rules as the Python daemon.
 //! No argument or result value is ever logged.
 
 pub mod auth;
+pub(crate) mod contract;
 mod files;
 pub mod framing;
 pub mod host;
+pub(crate) mod host_cmds;
 pub mod link;
 mod shells;
 mod system;
@@ -41,13 +43,16 @@ pub const MAX_SHELLS: usize = 16;
 pub const SHELL_OUTPUT_CAP: usize = 4 * 1024 * 1024;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const COMMAND_NAMES: [&str; 39] = [
+pub const COMMAND_NAMES: [&str; 49] = [
     "activity.config",
     "activity.correct",
     "activity.list",
     "activity.pause",
     "activity.resume",
+    "battery.info",
     "bridge.health",
+    "clipboard.get",
+    "clipboard.set",
     "code.copy",
     "code.delete",
     "code.edit",
@@ -59,6 +64,8 @@ pub const COMMAND_NAMES: [&str; 39] = [
     "code.write",
     "device.batch",
     "device.batch_write",
+    "disk.info",
+    "docker.list",
     "file.info",
     "file.read_base64",
     "file.search",
@@ -68,11 +75,15 @@ pub const COMMAND_NAMES: [&str; 39] = [
     "git.diff",
     "git.log",
     "git.status",
+    "journal.tail",
     "net.check",
+    "notify.send",
     "pkg.info",
     "process.kill",
     "process.list",
     "screen.capture",
+    "service.restart",
+    "service.status",
     "shell.kill",
     "shell.list",
     "shell.output",
@@ -81,6 +92,7 @@ pub const COMMAND_NAMES: [&str; 39] = [
     "shell.write",
     "system.info",
     "system.run",
+    "window.list",
 ];
 pub fn command_names() -> &'static [&'static str] {
     &COMMAND_NAMES
@@ -88,13 +100,15 @@ pub fn command_names() -> &'static [&'static str] {
 pub fn is_mutating(name: &str) -> bool {
     MUTATING.contains(&name)
 }
-/// commands_v2 advertised in link.register (device/tools.py
-/// DEFAULT_COMMANDS, extracted verbatim; same 39 names).
+/// commands_v2 advertised in link.register: the descriptor is the
+/// contract (same 49 names as COMMAND_NAMES, drift-guarded by tests).
 pub fn commands_v2() -> Value {
     serde_json::from_str(include_str!("commands_v2.json")).unwrap_or_else(|_| json!({}))
 }
 
-pub const MUTATING: [&str; 17] = [
+/// Approval-gated commands: mutations plus sensitive reads
+/// (clipboard.get, journal.tail).
+pub const MUTATING: [&str; 22] = [
     "code.write",
     "code.edit",
     "code.delete",
@@ -112,6 +126,11 @@ pub const MUTATING: [&str; 17] = [
     "process.kill",
     "device.batch_write",
     "screen.capture",
+    "clipboard.get",
+    "clipboard.set",
+    "notify.send",
+    "service.restart",
+    "journal.tail",
 ];
 pub(crate) const TRUSTED_FILE_TOOLS: [&str; 7] = [
     "code.write",
@@ -122,7 +141,7 @@ pub(crate) const TRUSTED_FILE_TOOLS: [&str; 7] = [
     "code.copy",
     "file.write_base64",
 ];
-pub(crate) const BATCH_READ_ONLY: [&str; 16] = [
+pub(crate) const BATCH_READ_ONLY: [&str; 21] = [
     "code.read",
     "code.list",
     "code.search",
@@ -139,6 +158,11 @@ pub(crate) const BATCH_READ_ONLY: [&str; 16] = [
     "shell.list",
     "shell.output",
     "activity.list",
+    "service.status",
+    "disk.info",
+    "battery.info",
+    "window.list",
+    "docker.list",
 ];
 
 #[derive(Debug, Clone)]
@@ -200,6 +224,7 @@ pub struct DeviceTools {
     pub(crate) cache: Mutex<ReadCache>,
     pub(crate) cache_hits: AtomicU64,
     pub(crate) cache_misses: AtomicU64,
+    pub(crate) idempotency: Mutex<HashMap<String, (String, Value, Instant)>>,
 }
 
 fn mode_byte(mode: ApprovalMode) -> u8 {
@@ -249,6 +274,7 @@ impl DeviceTools {
             cache: Mutex::new(HashMap::new()),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            idempotency: Mutex::new(HashMap::new()),
         }
     }
     pub fn set_approver(&mut self, approver: Approver) {
@@ -524,13 +550,43 @@ impl DeviceTools {
         self.dispatch_with_id("", name, params).await
     }
     pub async fn dispatch_with_id(&self, invoke_id: &str, name: &str, params: Value) -> Value {
+        let started = Instant::now();
+        let finish = |tools: &Self, status: &str, result: Value| -> Value {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            tools
+                .activity
+                .record_timed(invoke_id, "invoke", name, status, "", Some(duration_ms));
+            // Structured log: request id, command name, status, duration.
+            // Never argument or result values (DATA-PROTECTION.md).
+            let request_id: String = invoke_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
+                .take(64)
+                .collect();
+            eprintln!(
+                "bridge invoke request_id={} command={} status={} duration_ms={}",
+                if request_id.is_empty() {
+                    "-"
+                } else {
+                    &request_id
+                },
+                name,
+                status,
+                duration_ms
+            );
+            result
+        };
         self.reload_config();
         let mut params = match params {
             Value::Object(m) => m,
             _ => Map::new(),
         };
         if !COMMAND_NAMES.contains(&name) {
-            return json!({"ok": false, "error": "unknown_command"});
+            return finish(
+                self,
+                "unknown_command",
+                json!({"ok": false, "error": "unknown_command"}),
+            );
         }
         // A remote invoke may not name an approval id/fingerprint: strip
         // them (Python dispatch), the only trusted id is created locally.
@@ -542,6 +598,19 @@ impl DeviceTools {
         ] {
             params.remove(key);
         }
+        // Contract first: strict descriptor validation before any gate
+        // that could execute, approve or mutate.
+        if let Err(e) = contract::validate_params(name, &params) {
+            return finish(self, e.0, json!({"ok": false, "error": e.0}));
+        }
+        let dry_run = params
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let idempotency_key = params
+            .get("idempotency_key")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let proactive = params
             .remove("proactive")
             .and_then(|v| v.as_bool())
@@ -562,43 +631,93 @@ impl DeviceTools {
                 | "device.batch"
         );
         if !cfg.local_opt_in && !control {
-            return json!({"ok": false, "error": "local_opt_in_required"});
+            return finish(
+                self,
+                "local_opt_in_required",
+                json!({"ok": false, "error": "local_opt_in_required"}),
+            );
         }
-        if cfg.paused && !control {
-            return json!({"ok": false, "error": "paused"});
+        if cfg.paused && !control && !dry_run {
+            return finish(self, "paused", json!({"ok": false, "error": "paused"}));
         }
         if proactive
             && cfg.proactive_read_only
             && MUTATING.contains(&name)
+            && !dry_run
             && !(name == "system.run"
                 && params
                     .get("command")
                     .and_then(|v| v.as_str())
                     .is_some_and(|cmd| self.safe_command(cmd, &params).is_some()))
         {
-            return json!({"ok": false, "error": "proactive_read_only"});
+            return finish(
+                self,
+                "proactive_read_only",
+                json!({"ok": false, "error": "proactive_read_only"}),
+            );
         }
         if self.paused.load(Ordering::SeqCst)
             && MUTATING.contains(&name)
             && name != "activity.resume"
+            && !dry_run
         {
-            self.activity
-                .record(invoke_id, "invoke", name, "paused", "");
-            return json!({"ok": false, "error": "paused"});
+            return finish(self, "paused", json!({"ok": false, "error": "paused"}));
+        }
+        // Dry-run: validate + preview, no approval, no mutation.
+        if dry_run {
+            return match self.dry_run_preview(name, &params) {
+                Ok(payload) => finish(self, "dry_run", json!({"ok": true, "payload": payload})),
+                Err(e) => finish(self, e.0, json!({"ok": false, "error": e.0})),
+            };
+        }
+        // Idempotency: same key + same params replays the stored result
+        // without re-executing or re-asking approval; same key with
+        // different params is a conflict. In-memory, 1h TTL, capped;
+        // gateway retries are also covered by the persisted dedupe journal.
+        let fingerprint = idempotency_key.as_ref().map(|_| {
+            use sha2::{Digest, Sha256};
+            let mut canonical = params.clone();
+            canonical.remove("idempotency_key");
+            let text = serde_json::to_string(&json!([name, canonical])).unwrap_or_default();
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        });
+        if let (Some(key), Some(fp)) = (&idempotency_key, &fingerprint) {
+            let mut store = self.idempotency.lock().unwrap();
+            store.retain(|_, (_, _, at)| at.elapsed().as_secs() < 3600);
+            if let Some((stored_fp, payload, _)) = store.get(key) {
+                if stored_fp == fp {
+                    let mut payload = payload.clone();
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("idempotent_replay".into(), json!(true));
+                    }
+                    return finish(
+                        self,
+                        "idempotent_replay",
+                        json!({"ok": true, "payload": payload}),
+                    );
+                }
+                return finish(
+                    self,
+                    "idempotency_conflict",
+                    json!({"ok": false, "error": "idempotency_conflict"}),
+                );
+            }
         }
         if let Some(code) = self.approval_verdict(name, &params).await {
-            self.activity.record(invoke_id, "invoke", name, code, "");
-            return json!({"ok": false, "error": code});
+            return finish(self, code, json!({"ok": false, "error": code}));
         }
         match self.handle(name, &params).await {
             Ok(payload) => {
-                self.activity.record(invoke_id, "invoke", name, "ok", "");
-                json!({"ok": true, "payload": payload})
+                if let (Some(key), Some(fp)) = (idempotency_key, fingerprint) {
+                    let mut store = self.idempotency.lock().unwrap();
+                    if store.len() >= 256 {
+                        store.clear();
+                    }
+                    store.insert(key, (fp, payload.clone(), Instant::now()));
+                }
+                finish(self, "ok", json!({"ok": true, "payload": payload}))
             }
-            Err(e) => {
-                self.activity.record(invoke_id, "invoke", name, e.0, "");
-                json!({"ok": false, "error": e.0})
-            }
+            Err(e) => finish(self, e.0, json!({"ok": false, "error": e.0})),
         }
     }
 
@@ -660,6 +779,16 @@ impl DeviceTools {
             "activity.correct" => self.activity_correct(p),
             "device.batch" => self.batch(p, false).await,
             "device.batch_write" => self.batch(p, true).await,
+            "clipboard.get" => self.clipboard_get().await,
+            "clipboard.set" => self.clipboard_set(p).await,
+            "notify.send" => self.notify_send(p).await,
+            "service.status" => self.service_status(p).await,
+            "service.restart" => self.service_restart(p).await,
+            "journal.tail" => self.journal_tail(p).await,
+            "disk.info" => self.disk_info(p).await,
+            "battery.info" => Ok(self.battery_info()),
+            "window.list" => self.window_list().await,
+            "docker.list" => self.docker_list(p).await,
             _ => err("unknown_command"),
         }
     }
@@ -669,6 +798,7 @@ impl DeviceTools {
             "commands": COMMAND_NAMES.len(), "roots": self.roots_snapshot().len(),
             "shells_running": self.shells.lock().unwrap().values().filter(|s| s.exit_code.is_none()).count(),
             "uptime_s": self.started.elapsed().as_secs(), "pty": "supported",
+            "contract": {"descriptor_commands": commands_v2().as_object().map(|m| m.len()).unwrap_or(0), "strict_validation": true, "dry_run": true, "idempotency": true},
             "cache": {"hits": self.cache_hits.load(Ordering::SeqCst),
                       "misses": self.cache_misses.load(Ordering::SeqCst),
                       "entries": self.cache.lock().unwrap().len()},

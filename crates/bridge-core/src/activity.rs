@@ -90,6 +90,8 @@ pub struct ActivityEvent {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 pub struct ActivityStore {
@@ -130,6 +132,20 @@ impl ActivityStore {
     /// Append one event. Best-effort like Python: the timeline must never
     /// break a tool call, so IO failures are swallowed.
     pub fn record(&self, task_id: &str, kind: &str, command: &str, status: &str, text: &str) {
+        self.record_timed(task_id, kind, command, status, text, None)
+    }
+
+    /// Append one event with invoke duration (audit: id, command name,
+    /// status, duration only -- never argument or result values).
+    pub fn record_timed(
+        &self,
+        task_id: &str,
+        kind: &str,
+        command: &str,
+        status: &str,
+        text: &str,
+        duration_ms: Option<u64>,
+    ) {
         let mut event = Map::new();
         event.insert(
             "ts".into(),
@@ -142,6 +158,9 @@ impl ActivityStore {
         }
         if !status.is_empty() {
             event.insert("status".into(), json!(truncate_chars(status, 64)));
+        }
+        if let Some(duration_ms) = duration_ms {
+            event.insert("duration_ms".into(), json!(duration_ms));
         }
         if !text.is_empty() {
             event.insert(

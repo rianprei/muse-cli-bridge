@@ -263,6 +263,19 @@ impl DeviceTools {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
+            if let Err(e) = super::contract::validate_params(name, &params_map) {
+                results.push(json!({"command": name, "ok": false, "error": e.0}));
+                continue;
+            }
+            if params_map.get("dry_run").and_then(|v| v.as_bool()) == Some(true) {
+                match self.dry_run_preview(name, &params_map) {
+                    Ok(payload) => {
+                        results.push(json!({"command": name, "ok": true, "payload": payload}))
+                    }
+                    Err(e) => results.push(json!({"command": name, "ok": false, "error": e.0})),
+                }
+                continue;
+            }
             match Box::pin(self.handle(name, &params_map)).await {
                 Ok(payload) => {
                     results.push(json!({"command": name, "ok": true, "payload": payload}))

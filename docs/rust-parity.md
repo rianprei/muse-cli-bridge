@@ -447,3 +447,11 @@ removed; healthcheck systemd timer added; Python and Bun trees deleted;
 CI Rust-only. Enroll/refresh implemented and offline-proven; fresh live
 enroll needs operator OTP by design, live refresh not run against the
 running daemon (single-use token). No merge to main, no daemon swap.
+
+## Update 2026-12-25 — bridge-anything maximization
+
+Device surface is now 49 commands (39 parity + 10 host commands:
+clipboard.get/set, notify.send, service.status/restart, journal.tail,
+disk.info, battery.info, window.list, docker.list), with strict descriptor
+validation, dry_run previews and idempotency keys. The live contract and
+evidence table is BRIDGE.md; this file remains the Python->Rust parity record.

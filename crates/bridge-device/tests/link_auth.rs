@@ -250,7 +250,7 @@ fn framing_service_frames_assembler_and_commands() {
     );
     let other = encode_service(0, &vec![b'y'; 70_000], Some(7)).unwrap();
     assert!(assembler.feed(&other[0]).is_err(), "conflicting retransmit");
-    // commands_v2 advertises exactly the 39 dispatchable names.
+    // commands_v2 advertises exactly the 49 dispatchable names.
     let commands = commands_v2();
     let mut names: Vec<&str> = commands
         .as_object()
@@ -514,7 +514,7 @@ async fn link_register_invoke_dedupe_and_journal() {
     let params = transport.register_params();
     assert_eq!(params["node_id"], "homelink-test1");
     assert_eq!(params["device_family"], "homehub");
-    assert_eq!(params["commands_v2"].as_object().unwrap().len(), 39);
+    assert_eq!(params["commands_v2"].as_object().unwrap().len(), 49);
     assert_eq!(params["workspaces"].as_array().unwrap().len(), 1);
     transport.queue_invoke(
         "inv-1",
@@ -603,7 +603,7 @@ async fn link_refresh_once_per_outage_then_registers() {
     assert_eq!(transport.connects.load(Ordering::SeqCst), 2);
     transport.queue_invoke("inv-h", "bridge.health", json!({}));
     wait_for(|| transport.results().len() == 1).await;
-    assert_eq!(transport.results()[0]["payload"]["commands"], 39);
+    assert_eq!(transport.results()[0]["payload"]["commands"], 49);
     run.abort();
 }
 
@@ -787,5 +787,5 @@ async fn websocket_noise_loopback_register_and_invoke() {
         .unwrap();
     assert_eq!(result["id"], "inv-ws");
     assert_eq!(result["ok"], true);
-    assert_eq!(result["payload"]["commands"], 39);
+    assert_eq!(result["payload"]["commands"], 49);
 }

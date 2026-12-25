@@ -3,6 +3,9 @@
 //! `POST /v1/chat/completions`, `POST /v1/messages`, loopback default
 //! `127.0.0.1:8765`, optional `MUSE2API_ADMIN_KEY` auth on every route,
 //! fixed secret-free error bodies, SSE streaming and buffered replies.
+//! Bridge-anything: the admin key is stored only as a SHA-256 hash,
+//! scoped per route class (`models` / `chat`), and every request logs
+//! request id + method + path + status + duration (never values).
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -27,6 +30,7 @@ pub const DEFAULT_MODEL: &str = "muse";
 /// Single source of truth for `serve --http`'s loopback-only default bind.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8765";
 const ADMIN_KEY_ENV: &str = "MUSE2API_ADMIN_KEY";
+const ADMIN_KEY_SCOPES_ENV: &str = "MUSE2API_ADMIN_KEY_SCOPES";
 const FIXED_AUTH_MESSAGE: &str = "authentication required";
 const GENERIC_ERROR: &str = "engine error";
 
@@ -37,7 +41,26 @@ pub fn default_addr() -> SocketAddr {
 #[derive(Clone)]
 pub struct ServerState {
     engine: Arc<dyn ChatEngine>,
-    admin_key: Option<Arc<str>>,
+    /// SHA-256 of the admin key; the plaintext is never retained.
+    admin_key_hash: Option<[u8; 32]>,
+    /// Route-class scopes granted to the key: `models`, `chat`.
+    admin_scopes: Vec<String>,
+}
+
+fn hash_key(key: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(key.as_bytes()).into()
+}
+
+fn parse_scopes(raw: Option<&str>) -> Vec<String> {
+    match raw {
+        None => vec!["models".to_string(), "chat".to_string()],
+        Some(text) => text
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "models" || s == "chat")
+            .collect(),
+    }
 }
 
 impl ServerState {
@@ -45,23 +68,40 @@ impl ServerState {
     pub fn new(engine: Arc<dyn ChatEngine>) -> Self {
         Self {
             engine,
-            admin_key: None,
+            admin_key_hash: None,
+            admin_scopes: parse_scopes(None),
         }
     }
 
     pub fn with_admin_key(engine: Arc<dyn ChatEngine>, admin_key: Option<String>) -> Self {
-        let admin_key = admin_key.filter(|k| !k.is_empty()).map(Arc::from);
-        Self { engine, admin_key }
+        Self::with_admin_key_scopes(engine, admin_key, None)
+    }
+
+    pub fn with_admin_key_scopes(
+        engine: Arc<dyn ChatEngine>,
+        admin_key: Option<String>,
+        scopes: Option<&str>,
+    ) -> Self {
+        let admin_key_hash = admin_key.filter(|k| !k.is_empty()).map(|k| hash_key(&k));
+        Self {
+            engine,
+            admin_key_hash,
+            admin_scopes: parse_scopes(scopes),
+        }
     }
 
     /// Read `MUSE2API_ADMIN_KEY` once, at startup. Unset/empty = open.
     /// The key is never logged or echoed.
     pub fn from_env(engine: Arc<dyn ChatEngine>) -> Self {
-        Self::with_admin_key(engine, std::env::var(ADMIN_KEY_ENV).ok())
+        Self::with_admin_key_scopes(
+            engine,
+            std::env::var(ADMIN_KEY_ENV).ok(),
+            std::env::var(ADMIN_KEY_SCOPES_ENV).ok().as_deref(),
+        )
     }
 
     pub fn auth_enabled(&self) -> bool {
-        self.admin_key.is_some()
+        self.admin_key_hash.is_some()
     }
 }
 
@@ -105,13 +145,13 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Bearer and x-api-key are accepted independently: one bad header cannot
 /// veto the other.
-fn authorized(headers: &HeaderMap, admin_key: &str) -> bool {
+fn authorized(headers: &HeaderMap, admin_key_hash: &[u8; 32]) -> bool {
     for value in headers.get_all(header::AUTHORIZATION) {
         if let Ok(value) = value.to_str() {
             let mut parts = value.splitn(2, char::is_whitespace);
             if let (Some(scheme), Some(token)) = (parts.next(), parts.next()) {
                 if scheme.eq_ignore_ascii_case("bearer")
-                    && ct_eq(token.trim().as_bytes(), admin_key.as_bytes())
+                    && ct_eq(&hash_key(token.trim()), admin_key_hash)
                 {
                     return true;
                 }
@@ -120,7 +160,7 @@ fn authorized(headers: &HeaderMap, admin_key: &str) -> bool {
     }
     for value in headers.get_all("x-api-key") {
         if let Ok(value) = value.to_str() {
-            if ct_eq(value.trim().as_bytes(), admin_key.as_bytes()) {
+            if ct_eq(&hash_key(value.trim()), admin_key_hash) {
                 return true;
             }
         }
@@ -137,12 +177,56 @@ fn unauthorized(path: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(body)).into_response()
 }
 
-async fn auth_guard(State(state): State<ServerState>, request: Request, next: Next) -> Response {
-    match &state.admin_key {
-        None => next.run(request).await,
-        Some(key) if authorized(request.headers(), key) => next.run(request).await,
-        Some(_) => unauthorized(request.uri().path()),
+fn required_scope(path: &str) -> Option<&'static str> {
+    match path {
+        "/v1/models" => Some("models"),
+        "/v1/chat/completions" | "/v1/messages" => Some("chat"),
+        _ => None,
     }
+}
+
+async fn auth_guard(State(state): State<ServerState>, request: Request, next: Next) -> Response {
+    let started = std::time::Instant::now();
+    let method = request.method().to_string();
+    let path = request.uri().path().to_string();
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
+                .take(64)
+                .collect::<String>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    let mut response = match &state.admin_key_hash {
+        None => next.run(request).await,
+        Some(hash) if authorized(request.headers(), hash) => {
+            match required_scope(&path) {
+                Some(scope) if !state.admin_scopes.iter().any(|s| s == scope) => (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": {"message": "scope not granted", "type": "invalid_request_error"}})),
+                )
+                    .into_response(),
+                _ => next.run(request).await,
+            }
+        }
+        Some(_) => unauthorized(&path),
+    };
+    eprintln!(
+        "bridge http request_id={} method={} path={} status={} duration_ms={}",
+        request_id,
+        method,
+        path,
+        response.status().as_u16(),
+        started.elapsed().as_millis()
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    response
 }
 
 // -- request translation ------------------------------------------------------
@@ -1115,6 +1199,22 @@ mod tests {
             assert_eq!(status, expected, "{headers:?}");
             assert!(!text.contains("test-key"), "key never echoed");
         }
+        // Scoped key: models-only key is refused on chat routes (403),
+        // and the stored credential is a hash, never the plaintext.
+        let scoped = ServerState::with_admin_key_scopes(
+            Arc::new(FakeEngine::text("ok")),
+            Some("test-key".to_string()),
+            Some("models"),
+        );
+        assert_eq!(scoped.admin_key_hash, Some(hash_key("test-key")));
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", "Bearer test-key")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, _, _) = send(router(scoped), req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let open =
             ServerState::with_admin_key(Arc::new(FakeEngine::text("ok")), Some(String::new()));
         assert!(!open.auth_enabled());

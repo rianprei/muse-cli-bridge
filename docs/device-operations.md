@@ -224,3 +224,12 @@ Operator checklist (owner: local operator):
 
 - `../README.md` — "Advanced", "Approval modes", "Web-faithful TUI (`--pro`)", "Troubleshooting".
 - `approval-modes.md` — mode semantics, shortcuts, threat model and rollback.
+
+## Bridge-anything maximization (2026-12-25)
+
+49 device commands (39 + clipboard.get/set, notify.send, service.status,
+service.restart, journal.tail, disk.info, battery.info, window.list,
+docker.list). Contract, gates, params and evidence per command: BRIDGE.md.
+Strict descriptor validation, dry_run previews and idempotency_key replay
+are enforced in dispatch; audit events carry duration_ms. Sensitive reads
+(clipboard.get, journal.tail) are approval-gated and refused in batch.
