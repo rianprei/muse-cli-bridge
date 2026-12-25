@@ -1,0 +1,242 @@
+//! JSON-lines TUI bridge: the 53 methods.
+//!
+//! Implemented in Rust: validation + fixed errors, ping/shutdown/status,
+//! send/new_chat via the router, workflow/agent methods via bridge-core,
+//! raw route lookup, event_log/replay via the core event log.
+//! Read surfaces that need the live gateway (sessions/open/history/feed/
+//! goals/ideas/tasks/email/files/...) delegate to the installed `muse-cli`
+//! subprocess with an allowlisted argv mapping — the same delegation the
+//! Python bridge used — and return a fixed error when it is absent.
+//! TODO: replace delegation with native Noise gateway calls once the
+//! gateway exchange is live-proven (see noise.rs).
+
+use std::sync::Arc;
+
+use bridge_core::workflow::{EventLog, Workflow};
+use bridge_core::{ChatRequest, Engine};
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+use crate::methods::{required_params, METHODS};
+use crate::noise::NoiseEngine;
+use crate::router::Router;
+
+pub struct TuiBridge<E: Engine + 'static> {
+    router: Arc<Router>,
+    workflow: Workflow<E>,
+    noise: NoiseEngine,
+    muse_cli_bin: String,
+    pub should_shutdown: bool,
+}
+
+impl<E: Engine + 'static> TuiBridge<E> {
+    pub fn new(router: Arc<Router>, workflow: Workflow<E>) -> Self {
+        Self {
+            router,
+            workflow,
+            noise: NoiseEngine::new(),
+            muse_cli_bin: std::env::var("MUSE_CLI_BIN").unwrap_or_else(|_| "muse-cli".into()),
+            should_shutdown: false,
+        }
+    }
+
+    fn delegate_argv(method: &str, params: &Value) -> Option<Vec<String>> {
+        let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let sid = params
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let argv: Vec<&str> = match method {
+            "connect" => vec!["status", "--json"],
+            "login" => vec!["login", "--json"],
+            "sessions" => vec!["sessions", "--json"],
+            "open" => vec!["open", sid, "--json"],
+            "history" => vec!["history", sid, "--json"],
+            "session_op" => vec![
+                "session",
+                params.get("op").and_then(|v| v.as_str()).unwrap_or(""),
+                sid,
+                "--json",
+            ],
+            "feed" => vec!["feed", "--json"],
+            "feed_react" => vec!["feed", "react", "--json"],
+            "goals" => vec!["goals", "--json"],
+            "goal" => vec!["goal", id, "--json"],
+            "ideas" => vec!["ideas", "--json"],
+            "idea" => vec!["idea", id, "--json"],
+            "idea_exec" => vec!["idea", "exec", id, "--json"],
+            "tasks" => vec!["tasks", "--json"],
+            "task_runs" => vec!["task", "runs", "--json"],
+            "task_run" => vec!["task", "run", id, "--json"],
+            "email" => vec!["email", "--json"],
+            "email_thread" => vec!["email", "thread", id, "--json"],
+            "files" => vec!["files", "--json"],
+            "download" => vec![
+                "download",
+                params.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                "--json",
+            ],
+            "voices" => vec!["voices", "--json"],
+            "voice" => vec!["voice", "--json"],
+            "peers" => vec!["peers", "--json"],
+            "unread" => vec!["unread", "--json"],
+            "seen" => vec!["seen", "--json"],
+            "wake" => vec!["wake", "--json"],
+            "export_data" => vec!["export", "--json"],
+            "feed_prompt" => vec!["feed", "prompt", "--json"],
+            "session_start" => vec!["session", "start", "--json"],
+            "session_rename" => vec!["session", "rename", sid, "--json"],
+            "session_pin" => vec!["session", "pin", sid, "--json"],
+            "session_unpin" => vec!["session", "unpin", sid, "--json"],
+            "session_archive" => vec!["session", "archive", sid, "--json"],
+            "session_unarchive" => vec!["session", "unarchive", sid, "--json"],
+            "session_delete" => vec!["session", "delete", sid, "--json"],
+            "watch" => vec!["watch", "--json"],
+            _ => return None,
+        };
+        Some(argv.into_iter().map(|s| s.to_string()).collect())
+    }
+
+    async fn delegate(&self, method: &str, params: &Value) -> Value {
+        let Some(argv) = Self::delegate_argv(method, params) else {
+            return json!({"error": "unavailable"});
+        };
+        match tokio::process::Command::new(&self.muse_cli_bin)
+            .args(&argv)
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|_| json!({"error": "invalid_upstream_json"})),
+            _ => json!({"error": "upstream_unavailable"}),
+        }
+    }
+
+    pub async fn handle(&mut self, method: &str, params: &Value) -> Value {
+        if !METHODS.contains(&method) {
+            return json!({"error": format!("unknown method: {method}")});
+        }
+        for required in required_params(method) {
+            if params.get(required).is_none() {
+                return json!({"error": format!("missing required param: {required}")});
+            }
+        }
+        let s = |k: &str| {
+            params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match method {
+            "ping" => json!({"ok": true}),
+            "shutdown" => {
+                self.should_shutdown = true;
+                json!({"ok": true})
+            }
+            "status" => {
+                let health: Vec<Value> = self
+                    .router
+                    .health_all()
+                    .await
+                    .into_iter()
+                    .map(|(name, h)| {
+                        json!({"engine": name, "status": h.status.as_str(), "detail": h.detail})
+                    })
+                    .collect();
+                json!({"engines": health, "workflow": self.workflow.status()})
+            }
+            "send" | "new_chat" => {
+                let mut req = ChatRequest::new(vec![json!({"role": "user", "content": s("text")})]);
+                req.session_id = params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.to_string());
+                let chunks: Vec<Value> = self
+                    .router
+                    .chat(req)
+                    .filter_map(|r| async move { r.ok() })
+                    .map(|c| json!({"kind": c.kind.as_str(), "text": c.text, "data": c.data}))
+                    .collect()
+                    .await;
+                json!({"chunks": chunks})
+            }
+            "raw" => {
+                let body = params.get("body").cloned().unwrap_or(json!({}));
+                match self.noise.raw(&s("method"), body).await {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": e}),
+                }
+            }
+            "event_log" | "replay" => {
+                let log = EventLog::default_log();
+                let after = params
+                    .get("after_seq")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                json!({"events": log.replay(params.get("session").and_then(|v| v.as_str()), after)})
+            }
+            "plan" => match self.workflow.plan(&s("prompt")).await {
+                Ok(text) => json!({"plan": text}),
+                Err(e) => json!({"error": e.to_string()}),
+            },
+            "grill" => match self.workflow.grill(&s("plan_text")).await {
+                Ok(text) => json!({"grill": text}),
+                Err(e) => json!({"error": e.to_string()}),
+            },
+            "request_approval" => {
+                let fingerprint = params
+                    .get("fingerprint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                match self
+                    .workflow
+                    .request_approval(&s("action"), &s("detail"), &fingerprint)
+                {
+                    Ok(id) => json!({"approval_id": id}),
+                    Err(e) => json!({"error": e.to_string()}),
+                }
+            }
+            "approve" => match self.workflow.approve(&s("approval_id"), &s("decision")) {
+                Ok(v) => v,
+                Err(e) => json!({"error": e.to_string()}),
+            },
+            "background" => match self.workflow.background(&s("session"), &s("prompt")) {
+                Ok(id) => json!({"agent_id": id}),
+                Err(e) => json!({"error": e.to_string()}),
+            },
+            "cancel_agent" => {
+                json!({"cancelled": self.workflow.cancel_agent(&s("agent_id")).await})
+            }
+            "remember" => match self.workflow.remember(&s("session"), &s("text")) {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"error": e.to_string()}),
+            },
+            "recall" => json!({"memory": self.workflow.recall(&s("session"))}),
+            "worktree" => match self.workflow.worktree(&s("name")) {
+                Ok(path) => json!({"path": path.to_string_lossy()}),
+                Err(e) => json!({"error": e.to_string()}),
+            },
+            _ => self.delegate(method, params).await,
+        }
+    }
+
+    /// One JSON-lines frame in, one frame out. Malformed input gets a fixed
+    /// error frame; the loop never dies on bad input.
+    pub async fn handle_line(&mut self, line: &str) -> String {
+        let frame: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return json!({"id": null, "error": "invalid_json"}).to_string(),
+        };
+        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let method = frame.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = frame.get("params").cloned().unwrap_or(json!({}));
+        let result = self.handle(method, &params).await;
+        if let Some(error) = result.get("error") {
+            json!({"id": id, "error": error}).to_string()
+        } else {
+            json!({"id": id, "result": result}).to_string()
+        }
+    }
+}
