@@ -6,8 +6,15 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 fn setup(mode: ApprovalMode) -> (DeviceTools, PathBuf) {
-    let dir =
-        std::env::temp_dir().join(format!("parity39-{}-{}-{}", std::process::id(), mode.as_str(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let dir = std::env::temp_dir().join(format!(
+        "parity39-{}-{}-{}",
+        std::process::id(),
+        mode.as_str(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let activity = ActivityStore::new(dir.join("activity"));

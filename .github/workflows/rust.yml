@@ -1,8 +1,4 @@
-# Rust rewrite CI (parity matrix: docs/rust-parity.md).
-# No secrets are used or needed. The Rust job is the gate; the Python/Bun
-# baseline jobs are conservative (continue-on-error) until they are proven
-# green on GitHub runners, then flip them to blocking and, in the final
-# parity commit, delete them together with the Python/Bun trees.
+# Rust-only CI (parity matrix: docs/rust-parity.md). No secrets needed.
 name: rust
 
 on:
@@ -65,37 +61,3 @@ jobs:
           path: target/release/muse-cli-bridge
           retention-days: 7
           if-no-files-found: error
-
-  python-baseline:
-    name: python baseline (746 tests, non-blocking)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: pip
-      - name: Install package + dev extra
-        run: pip install -e '.[dev]'
-      - name: pytest
-        run: python -m pytest -q
-
-  bun-baseline:
-    name: bun/tui baseline (208 tests, non-blocking)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    continue-on-error: true
-    defaults:
-      run:
-        working-directory: muse-tui
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - name: bun install (frozen lockfile)
-        run: bun install --frozen-lockfile
-      - name: bun test
-        run: bun test
-      - name: typecheck
-        run: bun run typecheck

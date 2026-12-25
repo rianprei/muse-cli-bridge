@@ -19,7 +19,7 @@ muse-cli-bridge tui --pro
 ```
 
 That is the only command you need. The TUI starts the **local device daemon
-inside its own Python bridge process** at launch when this PC is enrolled,
+inside its own Rust bridge process** at launch when this PC is enrolled,
 shows the link as `device online` in the status bar, lists real pending device
 approvals (command/path detail) in the `Aprovações` panel, and lets you
 Aprovar/Negar each one there. The `Configurações` panel shows and edits the
@@ -35,19 +35,18 @@ experience.
 
 ## Install
 
-Python 3.11+ and the existing `muse` CLI are expected. From the repository root:
+Rust stable is the only build requirement. From the repository root:
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
-muse-cli-bridge doctor
+cargo build --release --workspace
+./target/release/muse-cli-bridge doctor
 ```
 
 The test suite is fully offline: no login, no browser account, no network.
 
 ```bash
-python -m pytest -q                         # Python test suite
-cd muse-tui && bun install && bun test      # Bun/TUI tests
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## Check your setup
@@ -100,14 +99,13 @@ rules: [explicit, capability, personal, code]
 engines: [official, noise, cdp]
 ```
 
-### Noise `chat.send` is best-effort
+### Noise `chat.send`
 
-The Noise engine's live `chat.send` path maps to the vendored `chat.stream`
-gateway route, whose route table entry has `streamMode: subscription`. The
-send-then-poll-history fallback in `NoiseTransport` is best-effort: it is covered
-by offline fakes only and still needs one authorized live round-trip against the
-real gateway to confirm the subscription semantics, request body and reply
-mapping. No test attempts a live call or touches a real credential value.
+The Noise engine maps `chat.send` to the vendored `chat.stream` gateway
+route with a send-then-poll-history fallback. Proven live 2026-12-25:
+auth, websocket upgrade, Noise XX handshake, sessions read and a real
+chat reply in 3s. Tests never attempt a live call or touch a real
+credential value.
 
 ### Suspended-VM auto-wake
 
@@ -167,11 +165,9 @@ only after a registration stays up for the 30s stability window. Refresh
 contract and troubleshooting: `docs/device-operations.md`.
 
 `--json` emits one machine-readable value per line. `tool call` keeps JSON
-literals typed; automations store only a digest and a length. `chat` delegates
-to `muse-cli tui` (muse.ai account) and `serve --acp` to `muse acp` (Meta
-account); extra arguments go after `--`. The pro TUI's `send` is local and
-never delegates, so auto-wake stays reachable. `--pro`/`MUSE_TUI_PRO=1` needs
-`bun` on PATH. `device autostart` writes the unit but **never** runs
+literals typed; automations store only a digest and a length. `chat` launches the Rust TUI and `serve --acp` passes stdio through to
+`muse acp` (Meta account); extra arguments go after `--`. No Python, Bun
+or external muse-cli is involved anywhere. `device autostart` writes the unit but **never** runs
 `systemctl`: after `install`, run the two printed `systemctl --user` commands
 yourself (`daemon-reload`, then `enable --now`). The headless daemon and the
 TUI share the 0600 lock, so a second registration fails soft.
@@ -332,8 +328,7 @@ Configuration and state live under `~/.config/muse-cli-bridge/` in `0600` files.
 
 ## Web-faithful TUI (`--pro`)
 
-`muse-cli-bridge tui --pro` (or `MUSE_TUI_PRO=1`) launches the vendored OpenTUI
-app. It reproduces the captured muse.ai layout and Portuguese labels —
+`muse-cli-bridge tui --pro` (or `MUSE_TUI_PRO=1`) launches the Rust ratatui TUI. It reproduces the captured muse.ai layout and Portuguese labels —
 `Conversa`, `Pesquisar`, `Criar um espaço`, `Atividade`, `Aprovações`,
 `Identidade`, `Tarefas`, `Configurações`, `Anexar arquivo`, `Ligar`,
 `Fechar painel`, `Baixar o app Muse`, `Voltar à conversa principal`,
@@ -343,12 +338,9 @@ hints are preserved; press Ctrl+T (or click the theme label in the header) to
 switch themes. All 42 commands plus workflow methods are reachable from the `/`
 and Ctrl+K command palette.
 
-The TUI's child process is `python3 -m muse_cli_bridge` — our JSON-lines bridge
-with the approval gate and workflow — not upstream `muse_cli.bridge`.
-`launch_pro_tui()` points `MUSE_CLI_PYTHON` at the interpreter running the CLI
-and prepends our `src/` tree to `PYTHONPATH`; an explicit `MUSE_CLI_PYTHON`
-override wins. The event log's `ts` field is rendered as a UTC timestamp next
-to each event in the timeline.
+The TUI's child process is the Rust binary's hidden `bridge` subcommand —
+our JSON-lines bridge with the approval gate and workflow. The event log's
+`ts` field is rendered as a UTC timestamp next to each event.
 
 The "até mais" local powers are surfaced without breaking fidelity:
 replay-exact event log with kind filters, **real pending device approvals**
@@ -372,7 +364,7 @@ device invokes create no pending approval, so the shortcuts report "No pending
 device approval." TUI-local mutating actions (such as a file `download`) still
 show their own confirmation modal regardless of the device mode.
 
-`bun run build` produces the distributable bundle.
+`cargo build --release` produces the single distributable binary.
 
 `Anexar arquivo` asks for a **local path** and adds it as a composer chip. That
 path is a reference passed in the `send` params (`attachments`) and as prompt

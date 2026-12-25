@@ -12,8 +12,8 @@ mod system;
 
 pub use auth::{normalize_otp, valid_node_id, AuthError, DeviceAuth, VmCredentials};
 pub use framing::{
-    autostart_unit, dedupe_key, safe_error_code, DedupeJournal, DeviceLock, Frame, FrameDecoder,
-    ServiceFrame,
+    autostart_unit, dedupe_key, healthcheck_service_unit, healthcheck_timer_unit, safe_error_code,
+    DedupeJournal, DeviceLock, Frame, FrameDecoder, ServiceFrame,
 };
 pub use link::{DeviceLink, LinkConfig, LinkError, LinkTransport, WsTransport};
 

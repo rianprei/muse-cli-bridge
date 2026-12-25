@@ -23,7 +23,9 @@ use bridge_core::{load_approval_mode_from, ActivityStore, Engine, EventLog, Heal
 use serde_json::{json, Value};
 
 use crate::auth::{valid_node_id, DeviceAuth};
-use crate::framing::{autostart_unit, DedupeJournal, DeviceLock};
+use crate::framing::{
+    autostart_unit, healthcheck_service_unit, healthcheck_timer_unit, DedupeJournal, DeviceLock,
+};
 use crate::link::{DeviceLink, LinkConfig, RefreshFn, WsTransport};
 use crate::{Approver, DeviceTools};
 
@@ -353,6 +355,12 @@ pub fn autostart_config_home() -> PathBuf {
     }
     bridge_core::config::home_dir().join(".config")
 }
+pub fn healthcheck_service_path() -> PathBuf {
+    autostart_config_home().join("systemd/user/muse-cli-bridge-healthcheck.service")
+}
+pub fn healthcheck_timer_path() -> PathBuf {
+    autostart_config_home().join("systemd/user/muse-cli-bridge-healthcheck.timer")
+}
 pub fn autostart_unit_path() -> PathBuf {
     autostart_config_home()
         .join("systemd/user")
@@ -395,17 +403,40 @@ pub fn autostart_install(
         file.sync_all()
     })();
     write.map_err(|_| "unit_write_failed")?;
-    Ok(json!({"installed": true,
+    for (path, text) in [
+        (healthcheck_service_path(), healthcheck_service_unit()),
+        (healthcheck_timer_path(), healthcheck_timer_unit()),
+    ] {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| "unit_write_failed")?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| "unit_write_failed")?;
+        file.write_all(text.as_bytes())
+            .map_err(|_| "unit_write_failed")?;
+    }
+    Ok(
+        json!({"installed": true, "healthcheck_timer": healthcheck_timer_path().display().to_string(),
               "enabled": autostart_wanted_path().exists(),
-              "unit": target.display().to_string()}))
+              "unit": target.display().to_string()}),
+    )
 }
 pub fn autostart_status() -> Value {
-    json!({"installed": autostart_unit_path().is_file(),
+    json!({"installed": autostart_unit_path().is_file(), "healthcheck_timer_installed": healthcheck_timer_path().is_file(),
            "enabled": autostart_wanted_path().is_file()
                || autostart_wanted_path().is_symlink()})
 }
 pub fn autostart_remove() -> Result<Value, &'static str> {
-    for path in [autostart_unit_path(), autostart_wanted_path()] {
+    for path in [
+        autostart_unit_path(),
+        autostart_wanted_path(),
+        healthcheck_service_path(),
+        healthcheck_timer_path(),
+    ] {
         if path.exists() || path.is_symlink() {
             fs::remove_file(&path).map_err(|_| "unit_remove_failed")?;
         }

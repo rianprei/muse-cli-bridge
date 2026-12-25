@@ -764,3 +764,13 @@ pub fn autostart_unit(binary: &Path, workspaces: &[PathBuf]) -> String {
     }
     format!("[Unit]\nDescription=Muse CLI Bridge headless device daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={}\nRestart=always\nRestartSec=5\n# Commands run by the daemon share its cgroup: an OOM-killed job must not stop it.\nOOMPolicy=continue\n\n[Install]\nWantedBy=default.target\n", argv.join(" "))
 }
+
+/// Healthcheck oneshot: restarts the daemon unit if it is not active.
+/// Log goes to ~/.local/state/muse-bridge/ via systemd StandardOutput.
+pub fn healthcheck_service_unit() -> String {
+    "[Unit]\nDescription=Muse CLI Bridge healthcheck\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -c \"systemctl --user is-active --quiet muse-cli-bridge.service || systemctl --user restart muse-cli-bridge.service\"\nStandardOutput=append:%h/.local/state/muse-bridge/healthcheck.log\nStandardError=append:%h/.local/state/muse-bridge/healthcheck.log\n".to_string()
+}
+/// Healthcheck timer: every 2 minutes (BRIDGE.md contract).
+pub fn healthcheck_timer_unit() -> String {
+    "[Unit]\nDescription=Muse CLI Bridge healthcheck timer\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=2min\nUnit=muse-cli-bridge-healthcheck.service\n\n[Install]\nWantedBy=timers.target\n".to_string()
+}

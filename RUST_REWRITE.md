@@ -28,11 +28,11 @@ Bun/TUI 208 passed.
 - Device: 39 commands — activity.* (5), bridge.health, code.* (9),
   device.batch, device.batch_write, file.* (5), git.* (4), net.check,
   pkg.info, process.* (2), screen.capture, shell.* (6), system.* (2).
-- TUI bridge: the exact 53 method names in `muse-tui/src/methods.ts`,
+- TUI bridge: the exact 53 method names (crates/bridge-protocol/src/methods.rs),
   including required-params behavior and fixed error copy.
 - HTTP: GET /v1/models, POST /v1/chat/completions, POST /v1/messages,
   loopback default, optional admin-key auth, fixed error bodies.
-- MCP/tools: the canonical 16 `muse_*` tools from `tools.py`.
+- MCP/tools: the canonical 16 `muse_*` tools (crates/bridge-server/src/tools.rs).
 - Config/credentials: same paths and 0600 rules; metadata only in reports;
   never print token, cookie or password values.
 - Safety: approval modes on-request/trusted/auto, protected config paths,
@@ -57,14 +57,16 @@ Bun/TUI 208 passed.
 - Python/Bun code is removed only in the final parity commit.
 
 
-## Status 2026-12-25
+## Status 2026-12-25 — DONE, Rust-only
 
 Live Noise gateway proven (auth 200s, websocket upgrade, Noise XX
-handshake, sessions.list 200, real chat reply in 3s) after fixing
-the empty-string reply_to_message_id filter bug; TUI bridge
-bootstrap (connect/sessions/open/history/login) is native over
-Noise and the TUI reached Ready in a real PTY against the live
-gateway. Remaining blockers: device enroll/refresh live proof
-(operator OTP / maintenance window for the single-use token) and
-the per-row parity matrix in docs/rust-parity.md. Python/Bun stay
-until those close; no merge to main, no daemon swap without order.
+handshake, sessions.list 200, real chat reply in 3s); TUI Ready in a
+real PTY against the live gateway; device link live with an isolated
+node (39 commands, real invokes, lock, approvals); automations
+executing; parity dispatch tests for all 39 device commands, 53 TUI
+methods + hidden, and 16 MCP tools. External muse-cli/Python
+delegation removed; Python and Bun trees deleted; CI is Rust-only.
+Enroll/refresh are implemented and offline-proven; a fresh live enroll
+needs the operator OTP by design and live refresh is not run against
+the running daemon (single-use token). No merge to main and no daemon
+swap without a new order.

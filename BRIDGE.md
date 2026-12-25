@@ -2,7 +2,7 @@
 
 System of record: the operator's Linux PC. Client: Muse (device homelink-<device-id>).
 Access path: vendor gateway link.invoke -> DeviceTools.dispatch (no open port, no REST exposed).
-Contract: DEFAULT_COMMANDS in src/muse_cli_bridge/device/tools.py (32 commands).
+Contract: COMMAND_NAMES in crates/bridge-device/src/lib.rs (39 commands, Rust).
 Evidence rule: every command below was live-tested or unit-tested; nothing guessed.
 
 ## Data areas -> access path -> mode
