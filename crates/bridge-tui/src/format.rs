@@ -113,16 +113,29 @@ pub fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
+/// Local-offset datetime for a unix-ms timestamp (pure-Rust `time` crate;
+/// falls back to UTC when the local offset cannot be determined).
+fn local_dt(ms: i64) -> Option<time::OffsetDateTime> {
+    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()?;
+    let offset = time::UtcOffset::local_offset_at(dt).unwrap_or(time::UtcOffset::UTC);
+    Some(dt.to_offset(offset))
+}
+
 /// Local clock `h:mm AM` for a message timestamp; empty when unknown.
 pub fn clock(ms: i64) -> String {
     if ms == 0 {
         return String::new();
     }
-    match chrono::DateTime::from_timestamp_millis(ms) {
-        Some(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%-I:%M %p")
-            .to_string(),
+    match local_dt(ms) {
+        Some(dt) => {
+            let (h12, ampm) = match dt.hour() {
+                0 => (12, "AM"),
+                1..=11 => (dt.hour(), "AM"),
+                12 => (12, "PM"),
+                h => (h - 12, "PM"),
+            };
+            format!("{h12}:{:02} {ampm}", dt.minute())
+        }
         None => String::new(),
     }
 }
@@ -152,15 +165,15 @@ pub fn ago(ms: i64, now_ms: i64) -> String {
     if w < 5 {
         return format!("{w}w");
     }
-    match chrono::DateTime::from_timestamp_millis(ms) {
-        Some(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%b %-d")
-            .to_string(),
+    match local_dt(ms) {
+        Some(dt) => format!("{} {}", MONTHS_EN[(dt.month() as usize) - 1], dt.day()),
         None => String::new(),
     }
 }
 
+const MONTHS_EN: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 const MONTHS_PT: [&str; 12] = [
     "Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez",
 ];
@@ -179,24 +192,19 @@ pub fn web_day_label(ms: i64, now_ms: i64) -> String {
     if ms == 0 {
         return String::new();
     }
-    use chrono::{Datelike, TimeZone};
-    let Some(dt) = chrono::DateTime::from_timestamp_millis(ms) else {
+    let Some(local) = local_dt(ms) else {
         return String::new();
     };
-    let local = dt.with_timezone(&chrono::Local);
-    let now = chrono::Local
-        .timestamp_millis_opt(now_ms)
-        .single()
-        .unwrap_or(local);
-    let diff = (now.date_naive() - local.date_naive()).num_days();
+    let now = local_dt(now_ms).unwrap_or(local);
+    let diff = (now.date() - local.date()).whole_days();
     match diff {
         0 => "Hoje".to_string(),
         1 => "Ontem".to_string(),
-        2..=6 => WEEKDAYS_PT[local.weekday().num_days_from_monday() as usize].to_string(),
+        2..=6 => WEEKDAYS_PT[local.weekday().number_days_from_monday() as usize].to_string(),
         _ => {
             let base = format!(
                 "{} {}",
-                MONTHS_PT[(local.month() - 1) as usize],
+                MONTHS_PT[(local.month() as usize) - 1],
                 local.day()
             );
             if local.year() == now.year() {
@@ -513,8 +521,8 @@ pub fn spinner(tick: u64) -> &'static str {
 
 /// Event-log wall clock: fixed-width UTC HH:MM:SS (`eventlog.tsx`).
 pub fn event_time(ts: Option<f64>) -> String {
-    match ts.and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0)) {
-        Some(dt) => dt.format("%H:%M:%S").to_string(),
+    match ts.and_then(|t| time::OffsetDateTime::from_unix_timestamp(t as i64).ok()) {
+        Some(dt) => format!("{:02}:{:02}:{:02}", dt.hour(), dt.minute(), dt.second()),
         None => String::new(),
     }
 }
@@ -567,5 +575,8 @@ pub fn cadence(key: Option<&str>) -> String {
 }
 
 pub fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }

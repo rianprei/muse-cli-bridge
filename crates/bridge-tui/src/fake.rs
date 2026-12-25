@@ -222,7 +222,7 @@ struct DemoState {
 }
 
 fn demo_now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    crate::format::now_ms()
 }
 
 fn demo_seed_messages(now: i64) -> Vec<Value> {

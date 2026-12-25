@@ -7,6 +7,7 @@ use std::time::Instant;
 
 #[tokio::main]
 async fn main() {
+    bridge_core::install_tls_crypto_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let read_method = args
         .iter()

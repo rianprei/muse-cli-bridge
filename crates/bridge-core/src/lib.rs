@@ -8,6 +8,17 @@
 //! audit/activity without argument values.
 
 pub mod activity;
+
+/// Install the pure-Rust RustCrypto provider as rustls' process default.
+/// reqwest/tokio-tungstenite are built `no-provider` so no C/asm crypto
+/// (ring/aws-lc) is compiled in; every TLS path must call this first.
+/// Idempotent.
+pub fn install_tls_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls_rustcrypto::provider().install_default();
+    });
+}
 pub mod approval;
 pub mod auth;
 pub mod config;

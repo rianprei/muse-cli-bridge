@@ -19,7 +19,7 @@ anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+time = { version = "0.3", default-features = false, features = ["std", "parsing", "local-offset"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 dirs = "6"
@@ -31,7 +31,8 @@ prost = "0.13"
 prost-types = "0.13"
 ratatui = "0.29"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "socks"] }
+rustls-rustcrypto = "0.1.0-pre.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

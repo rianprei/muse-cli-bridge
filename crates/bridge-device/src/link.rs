@@ -209,6 +209,7 @@ impl LinkTransport for WsTransport {
                 .parse()
                 .map_err(|_| LinkError("connection_failed"))?,
         );
+        bridge_core::install_tls_crypto_provider();
         let (mut stream, _response) =
             tokio::time::timeout(self.timeout, tokio_tungstenite::connect_async(request))
                 .await

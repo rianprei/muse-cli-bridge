@@ -236,6 +236,7 @@ pub struct ReqwestAuthHttp {
 }
 impl ReqwestAuthHttp {
     pub fn new(cookie_path: PathBuf) -> Self {
+        bridge_core::install_tls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::none())

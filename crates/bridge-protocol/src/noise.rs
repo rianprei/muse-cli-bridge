@@ -512,6 +512,7 @@ impl NoiseAuth {
         Self::with_endpoints(AuthEndpoints::default())
     }
     pub fn with_endpoints(endpoints: AuthEndpoints) -> Self {
+        bridge_core::install_tls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(AUTH_TIMEOUT)
             .build()
@@ -1193,9 +1194,10 @@ fn activity_rows(raw: &[u8], since_ms: i64) -> Vec<Value> {
         };
         for item in items {
             let ts = item.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-            let at_ms = chrono::DateTime::parse_from_rfc3339(&ts.replace('Z', "+00:00"))
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or(0);
+            let at_ms =
+                time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+                    .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000) as i64)
+                    .unwrap_or(0);
             if at_ms != 0 && at_ms < since_ms - 1000 {
                 continue;
             }
@@ -1273,6 +1275,7 @@ impl NoiseClient {
         report
     }
     async fn open_websocket(&self, url: &str) -> Result<WsStream, String> {
+        bridge_core::install_tls_crypto_provider();
         match tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(url)).await {
             Ok(Ok((ws, _response))) => Ok(ws),
             Ok(Err(err)) => {

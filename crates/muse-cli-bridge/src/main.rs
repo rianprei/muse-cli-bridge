@@ -1062,6 +1062,7 @@ fn run(cli: Cli) -> i32 {
 }
 
 fn main() {
+    bridge_core::install_tls_crypto_provider();
     // Die quietly on EPIPE like a normal Unix filter (`tool list | head`)
     // instead of panicking inside println!.
     #[cfg(unix)]

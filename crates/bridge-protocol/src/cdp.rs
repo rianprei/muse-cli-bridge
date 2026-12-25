@@ -21,6 +21,7 @@ impl CdpEngine {
         Self::with_base(&format!("http://127.0.0.1:{port}"))
     }
     pub fn with_base(base_url: &str) -> Self {
+        bridge_core::install_tls_crypto_provider();
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client: reqwest::Client::new(),
