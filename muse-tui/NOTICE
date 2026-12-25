@@ -1,0 +1,51 @@
+muse-tui-pro — vendored OpenTUI application
+===========================================
+
+This directory contains a vendored MIT-licensed OpenTUI application base
+originally shipped with muse-cli (`muse_cli/tui/`), plus substantial local
+additions and rewrites for muse-tui-pro. It is not a verbatim upstream copy.
+
+Upstream project: musecli (muse-cli)
+Copyright (c) Nik <mntechsurvey@gmail.com>
+License: MIT
+Upstream URL: https://github.com/nikships/muse-cli
+Upstream license: https://github.com/nikships/muse-cli/blob/main/LICENSE
+
+`src/` and `test/` started from the upstream MIT base and now contain local
+work that is not upstream: `approve.tsx`, `web.ts`, `controller.ts`, the
+bridge-method palette (`palette.tsx`, `methods.ts`), the approval overlay, the
+JSON-params and local-path attachment inputs, the workflow/event-log panels,
+and their tests. `tsconfig.json` and `bun.lock` are likewise maintained locally.
+Local additions also include this NOTICE, a `.gitignore` for `node_modules/`,
+and a `build` npm script in `package.json`. The build script passes
+`--target=bun` (this is a terminal app, not a browser bundle) and
+`--external '@opentui/core-*'` (OpenTUI declares optional native packages for
+eight platforms; only the current platform is installed).
+
+The upstream copyright and MIT licence below are retained unchanged and apply
+to the vendored base; the local additions are part of the muse-tui-pro project.
+
+The upstream source is licensed under the MIT License. A copy of the MIT
+license text follows.
+
+MIT License
+
+Copyright (c) Nik <mntechsurvey@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
