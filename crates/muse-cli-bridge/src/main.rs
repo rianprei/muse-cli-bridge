@@ -389,28 +389,6 @@ fn parse_tool_args(items: &[String]) -> Result<Map<String, Value>, ()> {
     Ok(args)
 }
 
-fn which(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| {
-            candidate.is_file() && {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    candidate
-                        .metadata()
-                        .map(|m| m.permissions().mode() & 0o111 != 0)
-                        .unwrap_or(false)
-                }
-                #[cfg(not(unix))]
-                {
-                    true
-                }
-            }
-        })
-}
-
 /// Replace this process with `program args...` (true pass-through).
 /// Only returns on failure, with a fixed secret-free line.
 fn exec_program(program: &str, args: &[String]) -> i32 {
