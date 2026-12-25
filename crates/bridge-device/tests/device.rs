@@ -127,10 +127,7 @@ async fn background_shell_write_output() {
 async fn output_cap_spills() {
     let (t, dir) = tools(ApprovalMode::Auto);
     let r = t
-        .dispatch(
-            "system.run",
-            json!({"command": "yes y | head -c 400000"}),
-        )
+        .dispatch("system.run", json!({"command": "yes y | head -c 400000"}))
         .await;
     assert_eq!(r["payload"]["truncated"], true);
     assert!(r["payload"]["stdout"].as_str().unwrap().len() <= 262_144);

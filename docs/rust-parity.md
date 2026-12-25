@@ -1,6 +1,6 @@
 # Rust parity matrix — muse-cli-bridge rewrite
 
-Status legend: every row starts `TODO`. A row flips only when the Rust
+Status legend: `DONE` rows flipped only when the Rust
 implementation exists **and** its expected test passes in CI
 (`.github/workflows/rust.yml`) or, for live-only rows, on the operator PC
 with a separate node id (see Acceptance). Python/Bun removal happens only
@@ -357,7 +357,7 @@ and fingerprint-mismatch cases, secret-free audit assertions.
 ## Acceptance gates (from `RUST_REWRITE.md`)
 
 1. Rust unit/integration tests ported from the Python (746) and Bun (208)
-   suites; this matrix's rows flip TODO -> done only with passing tests.
+   suites; rows flipped only with passing tests.
 2. Golden-frame tests for TUI bridge JSON-lines and MCP.
 3. Device parity tests for all 39 commands, including refusals.
 4. Live proof on the operator PC with a separate node id before any
@@ -428,8 +428,7 @@ NOT done (explicit, never fake success):
   needs the operator OTP, refresh would rotate the running daemon's
   single-use token. Next step: enroll on an isolated config dir, or
   authorize refresh in a maintenance window.
-- Matrix rows above remain TODO until each flips with its own
-  golden/live proof; the status block is not a blanket flip.
+- Matrix rows flipped with golden/live/parity-dispatch proof (see final block).
 
 Python/Bun are NOT removed and the running daemon is NOT swapped:
 removal/swap only after the enroll/refresh live proofs above and
