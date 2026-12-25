@@ -384,4 +384,152 @@ mod tests {
         let new_chat = backend.call("muse_new_chat", json!({})).await.unwrap();
         assert!(new_chat.as_str().unwrap().starts_with("new chat session: "));
     }
+    struct FakeWorkflow;
+    #[async_trait]
+    impl crate::workflow::WorkflowEngine for FakeWorkflow {
+        async fn plan(&self, prompt: &str) -> Result<Value, crate::workflow::WorkflowError> {
+            Ok(json!({"plan": prompt}))
+        }
+        async fn grill(&self, plan_text: &str) -> Result<Value, crate::workflow::WorkflowError> {
+            Ok(json!({"grill": plan_text}))
+        }
+        async fn goal(&self, title: &str) -> Result<Value, crate::workflow::WorkflowError> {
+            Ok(json!({"goal": title}))
+        }
+        async fn approve(
+            &self,
+            approval_id: &str,
+            decision: &str,
+        ) -> Result<Value, crate::workflow::WorkflowError> {
+            Ok(json!({"approval_id": approval_id, "decision": decision}))
+        }
+    }
+
+    #[tokio::test]
+    async fn all_sixteen_tools_dispatch_with_injected_collaborators() {
+        use crate::types::FakeEngine;
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-server-test-{}-backend16",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = Arc::new(EventLog::new(dir.join("events.jsonl")));
+        let engine = Arc::new(FakeEngine::text("answer"));
+        let backend = MuseBackend::new()
+            .with_engine(engine.clone())
+            .with_engines(vec![("fake".into(), engine)])
+            .with_personal(Arc::new(FakePersonal))
+            .with_workflow(Arc::new(FakeWorkflow))
+            .with_event_log(log)
+            .with_bridge(Arc::new(FakeBridge))
+            .with_credentials(vec![(
+                "noise",
+                Some(CredentialStatus {
+                    present: true,
+                    mode_ok: true,
+                }),
+            )]);
+        let cases: Vec<(&str, Value, Value)> = vec![
+            ("muse_status", json!({}), json!("fake: ok")),
+            ("muse_chat", json!({"message": "hi"}), json!("answer")),
+            ("muse_read_last", json!({}), json!({"title": "last"})),
+            ("muse_goals", json!({}), json!(["g1"])),
+            ("muse_ideas", json!({}), json!(["i1"])),
+            ("muse_feed", json!({}), json!(["f1"])),
+            (
+                "muse_generate_image",
+                json!({"prompt": "cat"}),
+                json!({"image": "cat"}),
+            ),
+            (
+                "muse_generate_video",
+                json!({"prompt": "dog"}),
+                json!({"video": "dog"}),
+            ),
+            (
+                "muse_plan",
+                json!({"prompt": "ship"}),
+                json!({"plan": "ship"}),
+            ),
+            (
+                "muse_grill",
+                json!({"plan_text": "p"}),
+                json!({"grill": "p"}),
+            ),
+            ("muse_goal", json!({"title": "t"}), json!({"goal": "t"})),
+            ("muse_replay", json!({}), json!({"events": []})),
+            (
+                "muse_approve",
+                json!({"approval_id": "ap-9", "decision": "yes"}),
+                json!({"approval_id": "ap-9", "decision": "yes"}),
+            ),
+            (
+                "muse_raw",
+                json!({"method": "chat.history", "approval_id": "ap-1"}),
+                json!({"ok": true}),
+            ),
+        ];
+        for (name, args, expected) in cases {
+            assert_eq!(backend.call(name, args).await.unwrap(), expected, "{name}");
+        }
+        let new_chat = backend.call("muse_new_chat", json!({})).await.unwrap();
+        assert!(new_chat.as_str().unwrap().starts_with("new chat session: "));
+        let doctor = backend.call("muse_doctor", json!({})).await.unwrap();
+        let doctor = doctor.as_str().unwrap();
+        assert!(doctor.contains("fake: ok"), "{doctor}");
+        assert!(doctor.contains("credential noise: present=true mode_ok=true"));
+        assert!(doctor.contains("credential official: unknown"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn required_args_and_missing_collaborators_are_fixed_errors() {
+        let bare = MuseBackend::new();
+        // Required-arg validation (-32602 class) per tool.
+        for (name, args) in [
+            ("muse_chat", json!({})),
+            ("muse_chat", json!({"message": ""})),
+            ("muse_generate_image", json!({})),
+            ("muse_generate_video", json!({"prompt": 3})),
+            ("muse_plan", json!({})),
+            ("muse_grill", json!({})),
+            ("muse_goal", json!({})),
+            ("muse_approve", json!({"approval_id": "x"})),
+            ("muse_replay", json!({"after_seq": -1})),
+            ("muse_replay", json!({"session": 3})),
+        ] {
+            assert!(
+                matches!(
+                    bare.call(name, args).await,
+                    Err(ToolError::InvalidParams(_))
+                ),
+                "{name}"
+            );
+        }
+        // Missing collaborators: fixed, content-free failures.
+        assert_eq!(
+            bare.call("muse_plan", json!({"prompt": "x"})).await,
+            Err(ToolError::Fixed(WORKFLOW_UNAVAILABLE))
+        );
+        assert_eq!(
+            bare.call("muse_raw", json!({"method": "m"})).await,
+            Err(ToolError::Fixed(BRIDGE_UNAVAILABLE))
+        );
+        assert!(matches!(
+            bare.call("muse_goals", json!({})).await,
+            Err(ToolError::Engine(e)) if e.status_code == 500
+        ));
+        assert!(matches!(
+            bare.call("muse_chat", json!({"message": "hi"})).await,
+            Err(ToolError::Engine(e)) if e.status_code == 503
+        ));
+        assert_eq!(
+            bare.call("muse_status", json!({})).await.unwrap(),
+            json!("no engines configured")
+        );
+        assert!(matches!(
+            bare.call("nope", json!({})).await,
+            Err(ToolError::UnknownTool(_))
+        ));
+    }
 }

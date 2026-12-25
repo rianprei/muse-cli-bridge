@@ -158,16 +158,20 @@ fn collect_chunks(req: CoreChatRequest) -> Vec<bridge_core::Chunk> {
     })
 }
 
+/// `exec --json` view of a chunk; error payloads are engine-supplied and
+/// reduced to a fixed marker so a cookie/token can never ride along.
+pub(crate) fn chunk_frame(chunk: &bridge_core::Chunk) -> serde_json::Value {
+    if chunk.kind == CoreChunkKind::Error {
+        return json!({"kind": "error", "text": "engine error", "data": {}});
+    }
+    json!({"kind": chunk.kind.as_str(), "text": chunk.text, "data": chunk.data})
+}
+
 fn print_chunks(chunks: &[bridge_core::Chunk], as_json: bool) -> bool {
     let failed = chunks.iter().any(|c| c.kind == CoreChunkKind::Error);
     if as_json {
         for chunk in chunks {
-            let frame = if chunk.kind == CoreChunkKind::Error {
-                json!({"kind": "error", "text": "engine error", "data": {}})
-            } else {
-                json!({"kind": chunk.kind.as_str(), "text": chunk.text, "data": chunk.data})
-            };
-            println!("{frame}");
+            println!("{}", chunk_frame(chunk));
         }
         return failed;
     }
@@ -243,5 +247,29 @@ pub fn run_pro_tui() -> i32 {
             eprintln!("error: tui failed to start");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bridge_core::models::ChunkKind as Kind;
+
+    #[test]
+    fn print_chunks_text_json_and_error() {
+        let ok = vec![
+            bridge_core::Chunk::text_delta("hel"),
+            bridge_core::Chunk::final_text("hello"),
+        ];
+        assert!(!print_chunks(&ok, false));
+        assert!(!print_chunks(&ok, true));
+        let mut err = bridge_core::Chunk::new(Kind::Error);
+        err.text = "cookie=secret".into();
+        assert!(print_chunks(&[err.clone()], true));
+        assert!(print_chunks(&[err], false));
+        assert_eq!(
+            chunk_frame(&bridge_core::Chunk::final_text("oi")),
+            json!({"kind": "final", "text": "oi", "data": {}})
+        );
     }
 }

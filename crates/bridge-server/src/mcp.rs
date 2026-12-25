@@ -326,4 +326,78 @@ mod tests {
         assert_eq!(bad_replay["error"]["code"], -32602);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[tokio::test]
+    async fn golden_initialize_exact_frame_and_string_id() {
+        let server = server();
+        let init = call(
+            &server,
+            json!({"jsonrpc":"2.0","id":"req-1","method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        )
+        .await;
+        assert_eq!(
+            init,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "result": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": "muse-cli-bridge", "version": "0.1.0"}
+                }
+            })
+        );
+        // Both notification spellings are answerless.
+        for method in ["notifications/initialized", "initialized"] {
+            let line = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\"}}");
+            assert!(server.handle_line(&line).await.is_none(), "{method}");
+        }
+        // tools/list is byte-equal to the canonical specs (single source).
+        let list = call(
+            &server,
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}),
+        )
+        .await;
+        let expected: Vec<Value> = crate::tools::tool_specs()
+            .iter()
+            .map(crate::tools::ToolSpec::to_mcp)
+            .collect();
+        assert_eq!(list["result"]["tools"], Value::Array(expected));
+    }
+
+    #[tokio::test]
+    async fn tools_call_dispatches_every_canonical_name() {
+        // Echo backend: proves MCP routing for all 16 names; the real
+        // backend semantics are covered in backend::tests.
+        struct Echo;
+        #[async_trait::async_trait]
+        impl crate::tools::ToolBackend for Echo {
+            async fn call(
+                &self,
+                name: &str,
+                args: Value,
+            ) -> Result<Value, crate::tools::ToolError> {
+                Ok(json!({"name": name, "args": args}))
+            }
+        }
+        let server = McpServer::with_backend(Arc::new(Echo), Hooks::empty());
+        for (i, name) in tool_names().iter().enumerate() {
+            let frame = call(
+                &server,
+                json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":name,"arguments":{"k":1}}}),
+            )
+            .await;
+            assert_eq!(frame["id"], json!(i), "{name}");
+            assert!(frame["result"].get("isError").is_none(), "{name}");
+            let text = frame["result"]["content"][0]["text"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(parsed, json!({"name": name, "args": {"k": 1}}), "{name}");
+        }
+        // Null arguments coerce to {} (Python parity).
+        let frame = call(
+            &server,
+            json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"muse_status","arguments":null}}),
+        )
+        .await;
+        assert!(frame["result"].get("isError").is_none());
+    }
 }

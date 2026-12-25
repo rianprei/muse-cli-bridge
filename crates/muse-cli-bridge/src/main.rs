@@ -20,8 +20,6 @@ use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 
 use bridge_core::models::{ChatRequest, EngineKind};
-#[cfg(test)]
-use bridge_core::models::{Chunk, ChunkKind};
 use bridge_core::{doctor_report_with, Health, RouteDecision};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -366,16 +364,6 @@ fn print_value(value: &Value, as_json: bool) {
     }
 }
 
-/// `exec --json` view of a chunk; error payloads are engine-supplied and
-/// reduced to a fixed marker so a cookie/token can never ride along.
-#[cfg(test)]
-fn chunk_frame(chunk: &Chunk) -> Value {
-    if chunk.kind == ChunkKind::Error {
-        return json!({"kind": "error", "text": "engine error", "data": {}});
-    }
-    json!({"kind": chunk.kind.as_str(), "text": chunk.text, "data": chunk.data})
-}
-
 /// Parse `host:port`; reject anything that is not an explicit bind.
 fn parse_bind(value: &str) -> Result<(String, u16), ()> {
     let (host, raw_port) = value.rsplit_once(':').ok_or(())?;
@@ -565,19 +553,26 @@ fn cmd_chat(args: ChatArgs) -> i32 {
     wiring::run_repl(if name == "muse" { "noise" } else { name })
 }
 
+/// Trace value aliases (cli.py choices): on/true/1/yes enable,
+/// off/false/0/no disable, status/None only reads.
+fn trace_value_enabled(value: Option<&str>) -> Option<bool> {
+    match value {
+        None | Some("status") => None,
+        Some("on" | "true" | "1" | "yes") => Some(true),
+        Some(_) => Some(false),
+    }
+}
+
 fn cmd_trace(args: TraceArgs) -> i32 {
-    let result = match args.value.as_deref() {
-        None | Some("status") => json!({"enabled": bridge_core::trace_enabled()}),
-        Some(value) => {
-            let enabled = matches!(value, "on" | "true" | "1" | "yes");
-            match bridge_core::set_trace_enabled(enabled) {
-                Ok(result) => result,
-                Err(_) => {
-                    eprintln!("error: trace_config_write_failed");
-                    return 1;
-                }
+    let result = match trace_value_enabled(args.value.as_deref()) {
+        None => json!({"enabled": bridge_core::trace_enabled()}),
+        Some(enabled) => match bridge_core::set_trace_enabled(enabled) {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("error: trace_config_write_failed");
+                return 1;
             }
-        }
+        },
     };
     if args.json {
         println!("{}", json_line(&result));
@@ -637,9 +632,12 @@ fn cmd_tool(command: ToolCommand) -> i32 {
 }
 
 fn cmd_hook(command: HookCommand) -> i32 {
+    cmd_hook_with(&wiring::hooks(), command)
+}
+
+fn cmd_hook_with(hooks: &bridge_server::Hooks, command: HookCommand) -> i32 {
     match command {
         HookCommand::List { json } => {
-            let hooks = wiring::hooks();
             for phase in bridge_server::HOOK_PHASES {
                 let parsed = bridge_server::HookPhase::parse(phase).expect("known phase");
                 let names = hooks.names(parsed);
@@ -657,7 +655,10 @@ fn cmd_hook(command: HookCommand) -> i32 {
 }
 
 fn cmd_automation(command: AutomationCommand) -> i32 {
-    let store = wiring::automation_store();
+    cmd_automation_with(&wiring::automation_store(), command)
+}
+
+fn cmd_automation_with(store: &bridge_server::AutomationStore, command: AutomationCommand) -> i32 {
     match command {
         AutomationCommand::List { json } => {
             for record in store.list() {
@@ -1192,15 +1193,15 @@ mod tests {
 
     #[test]
     fn chunk_frame_never_echoes_error_data() {
-        let mut chunk = Chunk::new(ChunkKind::Error);
+        let mut chunk = bridge_core::Chunk::new(bridge_core::models::ChunkKind::Error);
         chunk.text = "cookie=hatch_sess=x".into();
         chunk.data = json!({"token": "x"});
-        let frame = chunk_frame(&chunk);
+        let frame = wiring::chunk_frame(&chunk);
         assert_eq!(
             frame,
             json!({"kind": "error", "text": "engine error", "data": {}})
         );
-        let ok = chunk_frame(&Chunk::final_text("oi"));
+        let ok = wiring::chunk_frame(&bridge_core::Chunk::final_text("oi"));
         assert_eq!(ok["kind"], json!("final"));
     }
 
@@ -1222,5 +1223,686 @@ mod tests {
             1
         );
         assert_eq!(cmd_doctor(), 0);
+    }
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("muse-cli-bridge-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn help_lists_every_leaf_command() {
+        let mut cmd = Cli::command();
+        let help = cmd.render_long_help().to_string();
+        for name in [
+            "exec",
+            "doctor",
+            "route",
+            "serve",
+            "chat",
+            "tui",
+            "trace",
+            "tool",
+            "hook",
+            "automation",
+            "device",
+        ] {
+            assert!(help.contains(name), "top help missing {name}: {help}");
+        }
+        assert!(
+            !help.lines().any(|l| l.trim_start().starts_with("bridge ")),
+            "hidden bridge stays hidden: {help}"
+        );
+        let sub_help = |path: &[&str]| -> String {
+            let mut cmd = Cli::command();
+            for name in path {
+                cmd = cmd.find_subcommand_mut(name).unwrap().clone();
+            }
+            cmd.render_long_help().to_string()
+        };
+        let tool = sub_help(&["tool"]);
+        assert!(tool.contains("list") && tool.contains("call"), "{tool}");
+        assert!(sub_help(&["hook"]).contains("list"));
+        let automation = sub_help(&["automation"]);
+        for name in ["list", "add", "run"] {
+            assert!(automation.contains(name), "{automation}");
+        }
+        let device = sub_help(&["device"]);
+        for name in [
+            "status",
+            "refresh",
+            "mode",
+            "enroll",
+            "approvals",
+            "approve",
+            "daemon",
+            "autostart",
+            "register",
+        ] {
+            assert!(
+                device.contains(name),
+                "device help missing {name}: {device}"
+            );
+        }
+        let autostart = sub_help(&["device", "autostart"]);
+        for name in ["install", "status", "remove"] {
+            assert!(autostart.contains(name), "{autostart}");
+        }
+        let mode = sub_help(&["device", "mode"]);
+        for name in ["on-request", "trusted", "auto"] {
+            assert!(mode.contains(name), "{mode}");
+        }
+        let serve = sub_help(&["serve"]);
+        for flag in ["--http", "--mcp", "--acp", "127.0.0.1:8765"] {
+            assert!(serve.contains(flag), "{serve}");
+        }
+        let exec = sub_help(&["exec"]);
+        for flag in ["--engine", "--model", "--json", "--text"] {
+            assert!(exec.contains(flag), "{exec}");
+        }
+        // --help is a display request, not an error exit.
+        match parse(&["--help"]) {
+            Err(err) => assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp),
+            Ok(_) => panic!("--help must not parse as a command"),
+        }
+    }
+
+    #[test]
+    fn missing_and_unknown_arguments_are_rejected() {
+        for argv in [
+            vec!["bogus"],
+            vec!["exec"],
+            vec!["tool"],
+            vec!["tool", "call"],
+            vec!["hook"],
+            vec!["automation", "add", "only-name"],
+            vec!["device"],
+            vec!["device", "approve"],
+            vec!["device", "autostart"],
+            vec!["doctor", "extra"],
+            vec!["exec", "oi", "--bogus"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn exec_defaults_and_fixed_errors() {
+        let cli = parse(&["exec", "oi"]).unwrap();
+        match cli.command {
+            Command::Exec(args) => {
+                assert_eq!(args.engine, "noise");
+                assert!(!args.json && !args.text);
+                assert!(args.model.is_none());
+            }
+            _ => panic!("exec"),
+        }
+        let mk = |prompt: &str, engine: &str| ExecArgs {
+            prompt: prompt.into(),
+            engine: engine.into(),
+            model: None,
+            json: false,
+            text: false,
+        };
+        assert_eq!(cmd_exec(mk("", "noise")), 1);
+        assert_eq!(cmd_exec(mk("   ", "noise")), 1);
+        assert_eq!(cmd_exec(mk("oi", "bogus-engine")), 1);
+    }
+
+    #[test]
+    fn serve_modes_bind_and_acp_passthrough_parse() {
+        // Bare serve defaults to loopback HTTP in the handler.
+        let cli = parse(&["serve"]).unwrap();
+        match cli.command {
+            Command::Serve(args) => assert!(args.http.is_none() && !args.mcp && !args.acp),
+            _ => panic!("serve"),
+        }
+        let cli = parse(&["serve", "--http", "127.0.0.1:9000"]).unwrap();
+        match cli.command {
+            Command::Serve(args) => assert_eq!(args.http.as_deref(), Some("127.0.0.1:9000")),
+            _ => panic!("serve"),
+        }
+        let cli = parse(&["serve", "--acp", "--", "--flag", "value"]).unwrap();
+        match cli.command {
+            Command::Serve(args) => {
+                assert!(args.acp);
+                assert_eq!(args.passthrough, vec!["--flag", "value"]);
+            }
+            _ => panic!("serve"),
+        }
+        // Invalid bind is a fixed error, exit 1, before any socket.
+        for bind in ["nope", ":8765", "127.0.0.1:99999", "256.256.256.256:8765"] {
+            let args = ServeArgs {
+                http: Some(bind.into()),
+                mcp: false,
+                acp: false,
+                passthrough: vec![],
+            };
+            assert_eq!(cmd_serve(args), 1, "{bind}");
+        }
+        assert!(parse(&["serve", "--http", "--mcp"]).is_err());
+        // Missing passthrough program: fixed error, exit 1.
+        assert_eq!(exec_program("muse-cli-bridge-definitely-missing", &[]), 1);
+    }
+
+    #[test]
+    fn chat_and_tui_share_handler_and_reject_bad_engine() {
+        for argv in [vec!["chat"], vec!["tui"]] {
+            assert!(parse(&argv).is_ok());
+        }
+        let bad = || ChatArgs {
+            engine: Some("bogus-engine".into()),
+            pro: false,
+            passthrough: vec![],
+        };
+        assert_eq!(cmd_chat(bad()), 1);
+        let cli = parse(&["tui", "--engine", "noise", "--pro", "--", "--flag"]).unwrap();
+        match cli.command {
+            Command::Tui(args) => {
+                assert_eq!(args.engine.as_deref(), Some("noise"));
+                assert!(args.pro);
+                assert_eq!(args.passthrough, vec!["--flag"]);
+            }
+            _ => panic!("tui"),
+        }
+    }
+
+    #[test]
+    fn trace_aliases_and_status() {
+        for value in ["on", "true", "1", "yes"] {
+            assert_eq!(trace_value_enabled(Some(value)), Some(true), "{value}");
+            assert!(parse(&["trace", value, "--json"]).is_ok());
+        }
+        for value in ["off", "false", "0", "no"] {
+            assert_eq!(trace_value_enabled(Some(value)), Some(false), "{value}");
+            assert!(parse(&["trace", value]).is_ok());
+        }
+        assert_eq!(trace_value_enabled(None), None);
+        assert_eq!(trace_value_enabled(Some("status")), None);
+        // Status is read-only.
+        assert_eq!(
+            cmd_trace(TraceArgs {
+                value: None,
+                json: true
+            }),
+            0
+        );
+        assert_eq!(
+            cmd_trace(TraceArgs {
+                value: Some("status".into()),
+                json: false
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn route_whitespace_prompt_is_fixed_error() {
+        assert_eq!(
+            cmd_route(RouteArgs {
+                prompt: Some("  ".into()),
+                explain: false
+            }),
+            1
+        );
+        assert_eq!(
+            cmd_route(RouteArgs {
+                prompt: Some("refactor".into()),
+                explain: false
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn tool_list_and_call_fixed_errors() {
+        assert_eq!(bridge_server::tool_names().len(), 16);
+        assert_eq!(cmd_tool(ToolCommand::List { json: true }), 0);
+        assert_eq!(cmd_tool(ToolCommand::List { json: false }), 0);
+        assert_eq!(
+            cmd_tool(ToolCommand::Call {
+                name: "nope".into(),
+                arg: vec![],
+                json: false
+            }),
+            1
+        );
+        assert_eq!(
+            cmd_tool(ToolCommand::Call {
+                name: "muse_chat".into(),
+                arg: vec!["no-equals".into()],
+                json: true
+            }),
+            1
+        );
+        // JSON literals keep type, incl. nested/object/array/null.
+        let args = parse_tool_args(&[
+            "n=3".into(),
+            "f=1.5".into(),
+            "b=false".into(),
+            "z=null".into(),
+            "o={\"a\":1}".into(),
+            "a=[1,2]".into(),
+            "s=hello".into(),
+        ])
+        .unwrap();
+        assert_eq!(args["n"], json!(3));
+        assert_eq!(args["f"], json!(1.5));
+        assert_eq!(args["b"], json!(false));
+        assert_eq!(args["z"], Value::Null);
+        assert_eq!(args["o"], json!({"a": 1}));
+        assert_eq!(args["a"], json!([1, 2]));
+        assert_eq!(args["s"], json!("hello"));
+    }
+
+    #[test]
+    fn hook_list_phases_from_config() {
+        let hooks =
+            bridge_server::Hooks::from_yaml_str("pre_tool: [a]\npost_tool: b\non_event: [c, d]\n");
+        assert_eq!(cmd_hook_with(&hooks, HookCommand::List { json: true }), 0);
+        assert_eq!(cmd_hook_with(&hooks, HookCommand::List { json: false }), 0);
+        assert_eq!(
+            cmd_hook_with(
+                &bridge_server::Hooks::empty(),
+                HookCommand::List { json: false }
+            ),
+            0
+        );
+        assert_eq!(
+            hooks.list_json(),
+            json!({"pre_tool": ["a"], "post_tool": ["b"], "on_event": ["c", "d"]})
+        );
+    }
+
+    #[test]
+    fn automation_add_list_run_isolated_store() {
+        let dir = temp_dir("automation");
+        let store = bridge_server::AutomationStore::new(dir.join("automations.jsonl"));
+        assert_eq!(
+            cmd_automation_with(&store, AutomationCommand::List { json: true }),
+            0
+        );
+        assert_eq!(
+            cmd_automation_with(
+                &store,
+                AutomationCommand::Add {
+                    name: "job".into(),
+                    command: "true".into(),
+                    due_at: Some(100.0),
+                    interval: Some(60.0),
+                    json: true,
+                }
+            ),
+            0
+        );
+        // Invalid name/command rejected with fixed error.
+        assert_eq!(
+            cmd_automation_with(
+                &store,
+                AutomationCommand::Add {
+                    name: "Bad Name".into(),
+                    command: "true".into(),
+                    due_at: None,
+                    interval: None,
+                    json: false,
+                }
+            ),
+            1
+        );
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "job");
+        assert_eq!(listed[0].due_at, Some(100.0));
+        assert_eq!(listed[0].interval, Some(60.0));
+        // Not due yet: run is a no-op; due: executes and reschedules.
+        assert_eq!(
+            cmd_automation_with(
+                &store,
+                AutomationCommand::Run {
+                    now: Some(50.0),
+                    json: true
+                }
+            ),
+            0
+        );
+        assert_eq!(store.list()[0].due_at, Some(100.0));
+        assert_eq!(
+            cmd_automation_with(
+                &store,
+                AutomationCommand::Run {
+                    now: Some(100.0),
+                    json: true
+                }
+            ),
+            0
+        );
+        assert_eq!(store.list()[0].due_at, Some(160.0));
+        assert!(store.list()[0].enabled);
+        // Store file is private.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("automations.jsonl"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_status_mode_approvals_local_isolated() {
+        let dir = temp_dir("device-local");
+        let cfg = Some(dir.to_string_lossy().to_string());
+        // status: read-only, exit 0 both modes, no state created.
+        assert_eq!(
+            cmd_device(DeviceCommand::Status {
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Status {
+                json: false,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert!(!dir.join("device.json").exists());
+        // mode: default read, set, invalid rejected and unchanged.
+        assert_eq!(
+            cmd_device(DeviceCommand::Mode {
+                mode: None,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Mode {
+                mode: Some("trusted".into()),
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        let paths = device_paths(&cfg, &None);
+        assert_eq!(
+            bridge_core::load_approval_mode_from(&paths.approval_mode).as_str(),
+            "trusted"
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Mode {
+                mode: Some("bogus".into()),
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            1
+        );
+        assert_eq!(
+            bridge_core::load_approval_mode_from(&paths.approval_mode).as_str(),
+            "trusted",
+            "invalid mode unchanged"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&paths.approval_mode)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // approvals: empty inbox both modes.
+        assert_eq!(
+            cmd_device(DeviceCommand::Approvals {
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Approvals {
+                json: false,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        // approve: unknown id and --json without decision are fixed errors.
+        assert_eq!(
+            cmd_device(DeviceCommand::Approve {
+                approval_id: "apr-nope".into(),
+                yes: true,
+                no: false,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            1
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Approve {
+                approval_id: "apr-nope".into(),
+                yes: false,
+                no: false,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            1
+        );
+        // Seeded pending: grant binds to the exact id, then inbox empties.
+        let workflow = bridge_device::host::approval_workflow(&paths);
+        let id = workflow
+            .request_approval("device.system.run", "run ls", "fp-1")
+            .unwrap();
+        assert_eq!(workflow.pending_approvals().len(), 1);
+        assert_eq!(
+            cmd_device(DeviceCommand::Approvals {
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Approve {
+                approval_id: id.clone(),
+                yes: true,
+                no: false,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert!(bridge_device::host::approval_workflow(&paths)
+            .pending_approvals()
+            .is_empty());
+        // Replay of the decided id is refused.
+        assert_eq!(
+            cmd_device(DeviceCommand::Approve {
+                approval_id: id,
+                yes: true,
+                no: false,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            1
+        );
+        // Deny path.
+        let id2 = bridge_device::host::approval_workflow(&paths)
+            .request_approval("device.code.write", "write x", "fp-2")
+            .unwrap();
+        assert_eq!(
+            cmd_device(DeviceCommand::Approve {
+                approval_id: id2,
+                yes: false,
+                no: true,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_register_refresh_enroll_daemon_autostart_local() {
+        let dir = temp_dir("device-rest");
+        let cfg = Some(dir.to_string_lossy().to_string());
+        // register without --yes: strict no-op, nothing created.
+        assert_eq!(
+            cmd_device(DeviceCommand::Register {
+                yes: false,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert!(!dir.join("device.json").exists());
+        // register --yes: local state at 0600; second run already_registered.
+        assert_eq!(
+            cmd_device(DeviceCommand::Register {
+                yes: true,
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        assert!(dir.join("device.json").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("device.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            cmd_device(DeviceCommand::Register {
+                yes: true,
+                json: false,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // Fresh isolated dir: refresh/enroll/daemon fail fixed, offline.
+        let dir = temp_dir("device-offline");
+        let cfg = Some(dir.to_string_lossy().to_string());
+        assert_eq!(
+            cmd_device(DeviceCommand::Refresh {
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            1
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Enroll {
+                contact: Some(String::new()),
+                json: true,
+                config_dir: cfg.clone(),
+                state: None
+            }),
+            1
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Daemon {
+                workspaces: vec!["  ".into()],
+                once: true,
+                config_dir: cfg.clone(),
+                state: None,
+                node_id: None,
+                display_name: None,
+                no_refresh: true,
+            }),
+            1
+        );
+        assert_eq!(
+            cmd_device(DeviceCommand::Daemon {
+                workspaces: vec![],
+                once: true,
+                config_dir: cfg.clone(),
+                state: None,
+                node_id: None,
+                display_name: None,
+                no_refresh: true,
+            }),
+            1,
+            "not enrolled"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // autostart status is read-only; install/remove parse (unit file
+        // writes are bridge-device host tests, not run against real XDG).
+        assert_eq!(
+            cmd_device(DeviceCommand::Autostart {
+                command: AutostartCommand::Status { json: true }
+            }),
+            0
+        );
+        assert!(parse(&[
+            "device",
+            "autostart",
+            "install",
+            "--workspace",
+            "/tmp",
+            "--json"
+        ])
+        .is_ok());
+        assert!(parse(&["device", "autostart", "remove", "--json"]).is_ok());
+        // enroll: code is never an argv positional.
+        assert!(parse(&["device", "enroll", "123456"]).is_err());
+        assert!(parse(&["device", "enroll", "--contact", "a@b.c", "--json"]).is_ok());
+    }
+    #[test]
+    fn device_autostart_install_status_remove_isolated_xdg() {
+        let dir = temp_dir("autostart");
+        let cfg = temp_dir("autostart-cfg");
+        // SAFETY: edition 2021 set_var; only autostart paths read XDG here
+        // and the parallel status assertion is exit-code only.
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        let install = cmd_device(DeviceCommand::Autostart {
+            command: AutostartCommand::Install {
+                json: true,
+                workspaces: vec![cfg.to_string_lossy().to_string()],
+                config_dir: Some(cfg.to_string_lossy().to_string()),
+            },
+        });
+        let unit = dir.join("systemd/user/muse-cli-bridge.service");
+        let unit_text = std::fs::read_to_string(&unit).unwrap_or_default();
+        let status = cmd_device(DeviceCommand::Autostart {
+            command: AutostartCommand::Status { json: true },
+        });
+        let remove = cmd_device(DeviceCommand::Autostart {
+            command: AutostartCommand::Remove { json: true },
+        });
+        let gone = !unit.exists();
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(install, 0);
+        assert!(unit_text.contains("device daemon"), "{unit_text}");
+        assert_eq!(status, 0);
+        assert_eq!(remove, 0);
+        assert!(gone);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

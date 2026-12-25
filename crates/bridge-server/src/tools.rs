@@ -602,4 +602,71 @@ mod tests {
             .names(HookPhase::PreTool)
             .is_empty());
     }
+    #[test]
+    fn sixteen_specs_schema_golden_vs_python() {
+        // Exact transcription of MCP_TOOL_SPECS (tools.py): name,
+        // description and input_schema for every canonical tool.
+        let expected: Vec<Value> = serde_json::from_str(r#"[
+        {"name":"muse_status","description":"Report the health status of every configured engine (names and statuses only, never secrets).","inputSchema":{"type":"object","properties":{}}},
+        {"name":"muse_chat","description":"Send a message to Muse and return the assistant's text answer.","inputSchema":{"type":"object","properties":{"message":{"type":"string","description":"The user message to send."},"engine":{"type":"string","description":"Optional engine name to force."},"model":{"type":"string","description":"Optional model id."},"workspace":{"type":"string","description":"Optional workspace directory."}},"required":["message"]}},
+        {"name":"muse_new_chat","description":"Reset conversational context and start a fresh chat session.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"muse_read_last","description":"Return the most recent personal-agent chat session summary.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"muse_goals","description":"List the user's personal-agent goals.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"muse_ideas","description":"List the user's personal-agent idea cards.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"muse_feed","description":"List the user's personal-agent feed.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"muse_generate_image","description":"Generate an image from a text prompt using the CDP engine.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The image prompt."}},"required":["prompt"]}},
+        {"name":"muse_generate_video","description":"Generate a video from a text prompt using the CDP engine.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The video prompt."}},"required":["prompt"]}},
+        {"name":"muse_doctor","description":"Diagnose engine health and credential presence/permissions without revealing any secret values.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"muse_plan","description":"Create an actionable plan for a prompt using the configured workflow engine.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"What to plan."}},"required":["prompt"]}},
+        {"name":"muse_grill","description":"Stress-test a plan for gaps, assumptions and missing rollback.","inputSchema":{"type":"object","properties":{"plan_text":{"type":"string","description":"The plan to review."}},"required":["plan_text"]}},
+        {"name":"muse_goal","description":"Turn a short goal title into a concrete, measurable goal.","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"The goal title."}},"required":["title"]}},
+        {"name":"muse_replay","description":"Replay secret-free workflow events from the event log in sequence order.","inputSchema":{"type":"object","properties":{"after_seq":{"type":"integer","description":"Return only events with a higher sequence number."},"session":{"type":"string","description":"Optional session filter."}}}},
+        {"name":"muse_approve","description":"Approve or deny a pending mutating action by its approval id.","inputSchema":{"type":"object","properties":{"approval_id":{"type":"string","description":"The pending approval id."},"decision":{"type":"string","description":"approve/allow or deny/reject."}},"required":["approval_id","decision"]}},
+        {"name":"muse_raw","description":"Call an allowlisted gateway method through the bridge. Mutating calls use the bridge's approval gate: retry with the returned approval_id.","inputSchema":{"type":"object","properties":{"method":{"type":"string","description":"Gateway method (e.g. chat.history)."},"body":{"type":"object","description":"Request body object."},"params":{"type":"object","description":"Additional CLI params."},"timeout":{"type":"number","description":"Timeout in seconds."},"approval_id":{"type":"string","description":"Approval id from a prior pending response."}},"required":["method"]}}
+        ]"#).unwrap();
+        let got: Vec<Value> = tool_specs().iter().map(ToolSpec::to_mcp).collect();
+        assert_eq!(got, expected);
+        // Registry list_json is the same single source MCP advertises.
+        let registry = build_tool_registry(Arc::new(Echo), Hooks::empty());
+        assert_eq!(registry.list_json(), Value::Array(expected));
+        assert_eq!(registry.names(), tool_names());
+    }
+
+    #[tokio::test]
+    async fn registry_dispatches_all_sixteen_and_coerces_non_object_args() {
+        let registry = build_tool_registry(Arc::new(Echo), Hooks::empty());
+        for name in tool_names() {
+            let out = registry.call(name, json!({"k": 1})).await.unwrap();
+            assert_eq!(out, json!({"name": name, "args": {"k": 1}}), "{name}");
+        }
+        let out = registry.call("muse_status", json!([1, 2])).await.unwrap();
+        assert_eq!(out["args"], json!({}));
+    }
+
+    #[test]
+    fn hooks_yaml_phases_list_json_and_fail_closed() {
+        assert_eq!(HOOK_PHASES, ["pre_tool", "post_tool", "on_event"]);
+        for phase in HOOK_PHASES {
+            assert_eq!(HookPhase::parse(phase).unwrap().as_str(), phase);
+        }
+        assert!(HookPhase::parse("bogus").is_none());
+        let hooks =
+            Hooks::from_yaml_str("pre_tool: [a, b]\npost_tool: solo\non_event: []\nunknown: [x]\n");
+        assert_eq!(
+            hooks.list_json(),
+            json!({"pre_tool": ["a", "b"], "post_tool": ["solo"], "on_event": []})
+        );
+        // Malformed / non-mapping / missing file: no hooks, never an error.
+        for raw in [":: not yaml: [", "- just\n- a\n- list", "", "pre_tool: 42"] {
+            let hooks = Hooks::from_yaml_str(raw);
+            assert_eq!(
+                hooks.list_json(),
+                json!({"pre_tool": [], "post_tool": [], "on_event": []}),
+                "{raw:?}"
+            );
+        }
+        let missing = Hooks::load(Path::new("/nonexistent/hooks.yaml"));
+        assert!(missing.names(HookPhase::PreTool).is_empty());
+        assert!(Hooks::default_path().ends_with(".config/muse-cli-bridge/hooks.yaml"));
+    }
 }

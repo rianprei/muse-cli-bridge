@@ -994,4 +994,264 @@ mod tests {
         assert!(!ct_eq(b"", b""));
         assert!(!ct_eq(b"abc", b"abcd"));
     }
+    fn sse_frames(text: &str) -> Vec<Value> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|payload| *payload != "[DONE]")
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn golden_ids_and_sse_frame_shapes() {
+        let body = r#"{"stream":false,"messages":[{"role":"user","content":"hi"}]}"#;
+        let (_, _, text) = send(
+            app(FakeEngine::text("hello")),
+            post("/v1/chat/completions", body),
+        )
+        .await;
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let id = value["id"].as_str().unwrap();
+        assert!(id.starts_with("chatcmpl-") && id.len() == 9 + 24, "{id}");
+        assert_eq!(value["model"], "muse", "default model");
+        assert_eq!(
+            value["choices"][0]["message"],
+            json!({"role": "assistant", "content": "hello"})
+        );
+        let body = r#"{"stream":true,"messages":[]}"#;
+        let (_, headers, text) = send(
+            app(FakeEngine::text("hello")),
+            post("/v1/chat/completions", body),
+        )
+        .await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        let frames = sse_frames(&text);
+        assert_eq!(frames.len(), 2, "{text}");
+        assert_eq!(frames[0]["object"], "chat.completion.chunk");
+        assert_eq!(
+            frames[0]["choices"][0]["delta"],
+            json!({"content": "hello"})
+        );
+        assert_eq!(frames[0]["choices"][0]["finish_reason"], Value::Null);
+        assert_eq!(frames[1]["id"], frames[0]["id"]);
+        assert_eq!(frames[1]["choices"][0]["finish_reason"], "stop");
+        assert!(text.trim_end().ends_with("data: [DONE]"));
+        let (_, _, text) = send(app(FakeEngine::text("hello")), post("/v1/messages", "{}")).await;
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let id = value["id"].as_str().unwrap();
+        assert!(id.starts_with("msg_") && id.len() == 4 + 24, "{id}");
+        let body = r#"{"stream":true,"messages":[]}"#;
+        let (_, _, text) = send(app(FakeEngine::text("hello")), post("/v1/messages", body)).await;
+        let frames = sse_frames(&text);
+        let types: Vec<_> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert!(frames[0]["message"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("msg_"));
+        assert_eq!(
+            frames[2]["delta"],
+            json!({"type": "text_delta", "text": "hello"})
+        );
+        assert_eq!(frames[4]["delta"]["stop_reason"], "end_turn");
+        let req = HttpRequest::builder()
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let (_, _, text) = send(app(FakeEngine::text("x")), req).await;
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["data"].as_array().unwrap().len(), 1);
+        assert_eq!(value["data"][0]["object"], "model");
+        assert!(value["data"][0]["created"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn auth_matrix_bearer_and_x_api_key_independent() {
+        let state = ServerState::with_admin_key(
+            Arc::new(FakeEngine::text("ok")),
+            Some("test-key".to_string()),
+        );
+        let cases: Vec<(Vec<(&str, &str)>, StatusCode)> = vec![
+            (vec![], StatusCode::UNAUTHORIZED),
+            (vec![("authorization", "Bearer test-key")], StatusCode::OK),
+            (vec![("authorization", "bearer test-key")], StatusCode::OK),
+            (vec![("x-api-key", "test-key")], StatusCode::OK),
+            (
+                vec![("authorization", "Bearer wrong"), ("x-api-key", "test-key")],
+                StatusCode::OK,
+            ),
+            (
+                vec![("authorization", "Bearer test-key"), ("x-api-key", "wrong")],
+                StatusCode::OK,
+            ),
+            (
+                vec![("authorization", "Bearer wrong"), ("x-api-key", "wrong")],
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                vec![("authorization", "Basic test-key")],
+                StatusCode::UNAUTHORIZED,
+            ),
+            (vec![("authorization", "Bearer")], StatusCode::UNAUTHORIZED),
+            (vec![("x-api-key", "")], StatusCode::UNAUTHORIZED),
+        ];
+        for (headers, expected) in cases {
+            let mut builder = HttpRequest::builder().uri("/v1/models");
+            for (name, value) in &headers {
+                builder = builder.header(*name, *value);
+            }
+            let (status, _, text) =
+                send(router(state.clone()), builder.body(Body::empty()).unwrap()).await;
+            assert_eq!(status, expected, "{headers:?}");
+            assert!(!text.contains("test-key"), "key never echoed");
+        }
+        let open =
+            ServerState::with_admin_key(Arc::new(FakeEngine::text("ok")), Some(String::new()));
+        assert!(!open.auth_enabled());
+        let req = HttpRequest::builder()
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(router(open), req).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn fixed_error_bodies_both_surfaces_and_sse() {
+        for (code, message) in [
+            (503u16, "engine unavailable: authentication required"),
+            (502, "all engines failed"),
+            (500, "internal error"),
+        ] {
+            let body = r#"{"stream":false,"messages":[]}"#;
+            let (status, _, text) = send(
+                app(FakeEngine::failing(code)),
+                post("/v1/chat/completions", body),
+            )
+            .await;
+            assert_eq!(status.as_u16(), code);
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                json!({"error": {"message": message, "type": "server_error"}})
+            );
+            let (status, _, text) =
+                send(app(FakeEngine::failing(code)), post("/v1/messages", "{}")).await;
+            assert_eq!(status.as_u16(), code);
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                json!({"type": "error", "error": {"type": "server_error", "message": message}})
+            );
+        }
+        let engine = FakeEngine::new(vec![Chunk::text_delta("hi"), Chunk::error()]);
+        let body = r#"{"stream":true,"messages":[]}"#;
+        let (_, _, text) = send(app(engine), post("/v1/chat/completions", body)).await;
+        assert!(
+            text.contains(r#"{"error":{"message":"engine error","type":"server_error"}}"#),
+            "{text}"
+        );
+        let req = HttpRequest::builder()
+            .uri("/nope")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, text) = send(app(FakeEngine::text("x")), req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"detail": "Not Found"})
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_bind_real_tcp_and_explicit_bind_honored() {
+        assert!(default_addr().ip().is_loopback());
+        assert_eq!(DEFAULT_BIND, "127.0.0.1:8765");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        let state = ServerState::new(Arc::new(FakeEngine::text("ok")));
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET /v1/models HTTP/1.0\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.contains("200"), "{raw}");
+        assert!(raw.contains("\"id\":\"muse\""), "{raw}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disconnect_drops_engine_stream() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct NeverEngine(Arc<AtomicBool>);
+        #[async_trait::async_trait]
+        impl crate::types::ChatEngine for NeverEngine {
+            async fn stream(
+                &self,
+                _req: ChatRequest,
+            ) -> Result<crate::types::ChunkStream, EngineError> {
+                let flag = DropFlag(self.0.clone());
+                Ok(Box::pin(futures::stream::poll_fn(move |_| {
+                    let _ = &flag;
+                    std::task::Poll::Pending
+                })))
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let app = router(ServerState::new(Arc::new(NeverEngine(dropped.clone()))));
+        let body = r#"{"stream":true,"messages":[]}"#;
+        let response = app
+            .oneshot(post("/v1/chat/completions", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(response);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "engine stream dropped on disconnect"
+        );
+    }
+
+    #[test]
+    fn request_translation_passthrough_fields() {
+        let req = build_chat_request(
+            &json!({"model": "m1", "engine": "noise", "workspace": "/tmp", "tools": [{"type": "function"}], "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        assert_eq!(req.model.as_deref(), Some("m1"));
+        assert_eq!(req.engine.as_deref(), Some("noise"));
+        assert_eq!(req.workspace.as_deref(), Some("/tmp"));
+        assert_eq!(req.tools.unwrap().len(), 1);
+        assert!(req.stream, "OpenAI stream defaults true");
+        let req = build_anthropic_request(
+            &json!({"system": "be terse", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        assert_eq!(
+            req.messages[0],
+            json!({"role": "system", "content": "be terse"})
+        );
+        assert!(req.stream);
+        assert!(
+            !build_anthropic_request(&json!({})).stream,
+            "Anthropic defaults false"
+        );
+    }
 }

@@ -1,9 +1,10 @@
 # Rust parity matrix — muse-cli-bridge rewrite
 
-Status legend: `DONE` = Rust implementation exists and its proof passes
-(Rust tests in CI, parity dispatch tests, or live proof on the operator PC
-with a separate node id). Python/Bun were removed in the final parity
-commit; this matrix is the historical contract they were ported from.
+Status legend: every row starts `TODO`. A row flips only when the Rust
+implementation exists **and** its expected test passes in CI
+(`.github/workflows/rust.yml`) or, for live-only rows, on the operator PC
+with a separate node id (see Acceptance). Python/Bun removal happens only
+in the final parity commit (`RUST_REWRITE.md`).
 
 Baseline (main `181ae82`, per `RUST_REWRITE.md`): Python src 13,710 LOC +
 tests 15,780 LOC, **746 passed**; TUI src 6,451 LOC + tests 4,557 LOC,
@@ -78,6 +79,17 @@ l.1271-1291); `--json` variants print machine-readable JSON.
 | `device daemon` | `--workspace DIR` (repeatable), `--once` | cli.py:1236 | headless link; roots default workspaces.json or cwd | DONE |
 | `device autostart install/status/remove` | `--json` | cli.py:1247 | systemd user unit write/inspect/remove, no secrets | DONE |
 | `device register` | `--yes` required, `--json` | cli.py:1259 | legacy local-only; without `--yes` nothing changes | DONE |
+
+Proof (Frente B, 2026-12-25): `cargo test -p muse-cli-bridge` 21 passed
+(help lists every leaf, missing/unknown args, exec defaults + fixed
+errors, serve bind/ACP passthrough, chat/tui shared handler, trace
+aliases, tool list/call + JSON-typed args, hook phases, automation
+add/list/run on an isolated 0600 store, device status/mode/approvals/
+approve/register/refresh/enroll/daemon/autostart on isolated config
++ XDG dirs) and `cargo test -p bridge-server` 46 passed. Live-only
+remainders stay as in the status block: enroll needs the operator OTP
+and refresh would rotate the running daemon's single-use token;
+daemon/TUI/Noise chat were proven live in earlier fronts.
 
 ## 2. Device commands — 39
 
@@ -258,6 +270,13 @@ Required args for rows 8-16 are the exact `input_schema` in tools.py
 | 15 | `muse_approve` | per schema in tools.py | DONE |
 | 16 | `muse_raw` | per schema in tools.py | DONE |
 
+Proof (Frente B, 2026-12-25): schema golden vs Python `MCP_TOOL_SPECS`
+for all 16 (`sixteen_specs_schema_golden_vs_python`), registry + MCP
+`tools/call` dispatch for every name, backend dispatch for all 16 with
+injected collaborators, required-arg `-32602` and fixed
+missing-collaborator errors, MCP initialize exact golden frame +
+notifications answerless (`golden_initialize_exact_frame_and_string_id`).
+
 ## 5. HTTP routes
 
 Source: `src/muse_cli_bridge/server.py` (+ `adapters/openai.py`,
@@ -271,6 +290,13 @@ Source: `src/muse_cli_bridge/server.py` (+ `adapters/openai.py`,
 | bind | loopback default `127.0.0.1:8765`; no new exposed ports | bind tests | DONE |
 | admin auth | optional `MUSE2API_ADMIN_KEY` env; Bearer or `x-api-key`, constant-time compare, one bad header cannot veto the other (server.py:32,69-94) | auth matrix tests | DONE |
 | errors | fixed secret-free bodies: 401 authentication-required shape per path; 503/502/other fixed messages, never echo exception text (server.py:51-66,97+) | golden error bodies | DONE |
+
+Proof (Frente B, 2026-12-25): golden ids/SSE frame shapes both surfaces
+(buffered + streaming), auth matrix (Bearer/x-api-key independent, bad
+header cannot veto, empty key = open, key never echoed), fixed error
+bodies 400/401/404/500/502/503 both shapes + SSE error frame, real TCP
+on an explicit loopback bind, disconnect drops the engine stream
+(`disconnect_drops_engine_stream`).
 
 Engines behind the router (owner `bridge-protocol`, source `engines/` +
 `router.py` + `auth.py`): Noise-XX gateway, official CLI/MSP, CDP;
@@ -331,7 +357,7 @@ and fingerprint-mismatch cases, secret-free audit assertions.
 ## Acceptance gates (from `RUST_REWRITE.md`)
 
 1. Rust unit/integration tests ported from the Python (746) and Bun (208)
-   suites; rows flipped only with passing tests.
+   suites; this matrix's rows flip TODO -> done only with passing tests.
 2. Golden-frame tests for TUI bridge JSON-lines and MCP.
 3. Device parity tests for all 39 commands, including refusals.
 4. Live proof on the operator PC with a separate node id before any
@@ -397,25 +423,28 @@ Live proof 2026-12-25 (cookie renewed locally via Brave CDP to
   boot to Ready, main chat rendered, no fatal/error markers,
   Ctrl+K palette opens, clean exit.
 
-Final parity commit (2026-12-25, operator order "faça tudo em Rust"):
-- Parity dispatch tests added: all 39 device commands dispatched for
-  real (crates/bridge-device/tests/parity39.rs), all 53 TUI methods +
-  hidden device methods dispatched through TuiBridge
-  (crates/bridge-protocol/tests/parity_methods.rs), 16 MCP tools +
-  frames dispatched (crates/bridge-server/tests/parity_surface.rs),
-  on top of the existing unit/golden/live proofs above.
-- External delegation removed: no muse-cli subprocess, no Python bridge
-  child; feed_react/seen/export/files/download/watch/wake/session_op
-  are native Noise routes; chat launches the Rust TUI.
-- Healthcheck: autostart install also writes the 2-minute systemd
-  healthcheck service+timer units (log under ~/.local/state/muse-bridge/).
-- Python and Bun trees removed from the repo; CI is Rust-only.
-- Enroll/refresh: implemented and offline-proven (link_auth tests:
-  full OTP flow, rotation, stale/unchanged rejection, once-per-outage);
-  live daemon registration proven with an isolated node. A fresh live
-  enroll still needs the operator OTP by design, and live refresh is
-  not run against the running daemon because its token is single-use.
-- Running daemon NOT swapped and no merge to main without a new order.
-  Swap step: build release, stop the old daemon, start
-  `muse-cli-bridge device daemon` with the same config dir, verify
-  node online + invoke.
+NOT done (explicit, never fake success):
+- Device enroll/refresh LIVE: implemented + offline-proven; enroll
+  needs the operator OTP, refresh would rotate the running daemon's
+  single-use token. Next step: enroll on an isolated config dir, or
+  authorize refresh in a maintenance window.
+- Matrix rows above remain TODO until each flips with its own
+  golden/live proof; the status block is not a blanket flip.
+
+Python/Bun are NOT removed and the running daemon is NOT swapped:
+removal/swap only after the enroll/refresh live proofs above and
+the remaining matrix rows. The swap step is: build release, stop Python daemon,
+start `muse-cli-bridge device daemon` with the same config dir,
+verify node online + invoke, then remove Python/Bun in the final
+parity commit. No merge to main without a new order.
+
+
+## Final parity commit 2026-12-25 (Rust-only)
+
+Parity dispatch tests: 39 device commands (parity39.rs), 53 TUI methods
++ hidden (parity_methods.rs), 16 MCP tools (parity_surface.rs), plus
+Frente B CLI/MCP/HTTP golden tests. External muse-cli/Python delegation
+removed; healthcheck systemd timer added; Python and Bun trees deleted;
+CI Rust-only. Enroll/refresh implemented and offline-proven; fresh live
+enroll needs operator OTP by design, live refresh not run against the
+running daemon (single-use token). No merge to main, no daemon swap.
