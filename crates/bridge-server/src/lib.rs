@@ -1,1 +1,39 @@
-//! bridge-server — Rust rewrite crate.
+//! bridge-server — OpenAI/Anthropic HTTP surface, MCP stdio dispatcher,
+//! tool/hook/automation registries and workflow tools for muse-cli-bridge.
+//!
+//! Parity source: `src/muse_cli_bridge/{server,tools,automations,workflow}.py`
+//! and `src/muse_cli_bridge/adapters/{openai,anthropic,mcp}.py`.
+//!
+//! The upstream engine sits behind the local [`ChatEngine`] trait so this
+//! crate never depends on bridge-core/bridge-protocol internals; the binary
+//! crate injects the real router/engine. Error text crossing any public
+//! surface is fixed and secret-free (never upstream exception text).
+
+pub mod automations;
+pub mod backend;
+pub mod http;
+pub mod mcp;
+pub mod sanitize;
+pub mod tools;
+pub mod types;
+pub mod workflow;
+
+pub use automations::{AutomationError, AutomationStore, AutomationSummary};
+pub use backend::{CredentialStatus, MuseBackend, PersonalAgent, RawBridge};
+pub use http::{
+    build_anthropic_request, build_chat_request, default_addr, router, serve_http, ServerState,
+    DEFAULT_BIND, DEFAULT_MODEL,
+};
+pub use mcp::{serve_mcp_stdio, McpServer, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
+pub use sanitize::{is_secret_key, redact_text, sanitize};
+pub use tools::{
+    build_tool_registry, tool_names, tool_specs, HookContext, HookPhase, Hooks, Tool, ToolBackend,
+    ToolError, ToolRegistry, ToolSpec, HOOK_PHASES,
+};
+pub use types::{
+    ChatEngine, ChatRequest, Chunk, ChunkKind, ChunkStream, EngineError, FakeEngine, Health,
+    HealthStatus,
+};
+pub use workflow::{
+    default_event_log_path, EventLog, LocalWorkflow, WorkflowEngine, WorkflowError,
+};

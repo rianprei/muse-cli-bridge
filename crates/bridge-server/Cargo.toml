@@ -21,7 +21,5 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
-bridge-core = { path = "../bridge-core" }
-bridge-protocol = { path = "../bridge-protocol" }
 axum.workspace = true
 tower.workspace = true
