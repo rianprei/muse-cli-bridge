@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/bridge-core",
+  "crates/bridge-device",
+  "crates/bridge-protocol",
+  "crates/bridge-server",
+  "crates/bridge-tui",
+  "crates/muse-cli-bridge",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+futures = "0.3"
+glob = "0.3"
+ignore = "0.4"
+portable-pty = "0.8"
+prost = "0.13"
+prost-types = "0.13"
+ratatui = "0.29"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+snow = "0.9"
+textwrap = "0.16"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tower = "0.5"
+tracing = "0.1"
+unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,29 @@
+[package]
+name = "bridge-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+bridge-core = { path = "../bridge-core" }
+bridge-protocol = { path = "../bridge-protocol" }
+crossterm.workspace = true
+ratatui.workspace = true
+textwrap.workspace = true
+unicode-width.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "muse-cli-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "muse-cli-bridge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bridge-core = { path = "../bridge-core" }
+bridge-device = { path = "../bridge-device" }
+bridge-protocol = { path = "../bridge-protocol" }
+bridge-server = { path = "../bridge-server" }
+bridge-tui = { path = "../bridge-tui" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -22,3 +22,6 @@ muse-tui/dist/
 .DS_Store
 /target/
 **/target/
+
+# Rust
+/target/
