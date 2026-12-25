@@ -19,8 +19,12 @@ use std::io::{BufRead, Write};
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 
-use bridge_core::models::{ChatRequest, Chunk, ChunkKind, EngineKind};
-use bridge_core::{doctor_report, load_approval_mode, save_approval_mode, RouteDecision};
+use bridge_core::models::{ChatRequest, EngineKind};
+#[cfg(test)]
+use bridge_core::models::{Chunk, ChunkKind};
+use bridge_core::{
+    doctor_report_with, load_approval_mode, save_approval_mode, Health, RouteDecision,
+};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
 
@@ -67,6 +71,9 @@ enum Command {
         #[command(subcommand)]
         command: AutomationCommand,
     },
+    /// JSON-lines bridge for the Rust TUI (53 methods, stdio)
+    #[command(hide = true)]
+    Bridge,
     /// Muse device enrolment, daemon and legacy local state
     Device {
         #[command(subcommand)]
@@ -299,6 +306,7 @@ fn print_value(value: &Value, as_json: bool) {
 
 /// `exec --json` view of a chunk; error payloads are engine-supplied and
 /// reduced to a fixed marker so a cookie/token can never ride along.
+#[cfg(test)]
 fn chunk_frame(chunk: &Chunk) -> Value {
     if chunk.kind == ChunkKind::Error {
         return json!({"kind": "error", "text": "engine error", "data": {}});
@@ -393,21 +401,23 @@ fn cmd_exec(args: ExecArgs) -> i32 {
         eprintln!("error: engine unavailable");
         return 1;
     }
-    // Request shape is final; only the engine stream is missing.
-    let _req = {
-        let mut req = ChatRequest::user_prompt(args.prompt);
-        req.model = args.model;
-        req.stream = true;
-        req
-    };
-    let _ = (args.json, args.text, chunk_frame as fn(&Chunk) -> Value);
-    // TODO(bridge-protocol): Router/engines stream chunks here; --json
-    // prints chunk_frame per chunk, text prints final chunks only.
-    wiring::todo_error("bridge-protocol", &format!("exec --engine {}", args.engine))
+    let _ = args.text;
+    let mut req = ChatRequest::user_prompt(args.prompt);
+    req.model = args.model;
+    req.stream = true;
+    req.engine = Some(args.engine);
+    wiring::run_exec(req, args.json)
 }
 
 fn cmd_doctor() -> i32 {
-    for line in doctor_report() {
+    let router = wiring::router();
+    let health: std::collections::HashMap<String, Health> = runtime()
+        .block_on(router.health_all())
+        .into_iter()
+        .collect();
+    for line in
+        doctor_report_with(&|cred| health.get(cred.name()).cloned().unwrap_or_else(Health::ok))
+    {
         println!("{line}");
     }
     0
@@ -476,8 +486,7 @@ fn cmd_serve(args: ServeArgs) -> i32 {
 fn cmd_chat(args: ChatArgs) -> i32 {
     let pro = args.pro || std::env::var("MUSE_TUI_PRO").as_deref() == Ok("1");
     if pro {
-        // TODO(bridge-tui): run_tui replaces the vendored OpenTUI app.
-        return wiring::todo_error("bridge-tui", "chat --pro / tui --pro");
+        return wiring::run_pro_tui();
     }
     let name = args.engine.as_deref().unwrap_or("noise");
     if name == "official" {
@@ -493,8 +502,7 @@ fn cmd_chat(args: ChatArgs) -> i32 {
         eprintln!("error: engine unavailable");
         return 1;
     }
-    // TODO(bridge-protocol): local REPL over the selected engine.
-    wiring::todo_error("bridge-protocol", &format!("chat --engine {name} REPL"))
+    wiring::run_repl(if name == "muse" { "noise" } else { name })
 }
 
 fn cmd_trace(args: TraceArgs) -> i32 {
@@ -675,9 +683,11 @@ fn cmd_device(command: DeviceCommand) -> i32 {
             // TODO(bridge-device): DeviceTools + DeviceLink daemon.
             wiring::todo_error("bridge-device", "device daemon")
         }
-        DeviceCommand::Status { .. } => {
-            // TODO(bridge-device): DeviceManager status + enrollment status.
-            wiring::todo_error("bridge-device", "device status")
+        DeviceCommand::Status { json } => {
+            let mut status = wiring::device_status_local();
+            status["mode"] = json!(load_approval_mode().as_str());
+            print_value(&status, json);
+            0
         }
         DeviceCommand::Refresh { .. } => {
             // TODO(bridge-device): DeviceAuth::refresh, whitelisted output.
@@ -689,19 +699,48 @@ fn cmd_device(command: DeviceCommand) -> i32 {
             wiring::todo_error("bridge-device", "device enroll")
         }
         DeviceCommand::Autostart { command } => {
-            let action = match command {
-                AutostartCommand::Install { .. } => "install",
-                AutostartCommand::Status { .. } => "status",
-                AutostartCommand::Remove { .. } => "remove",
+            let (result, json) = match command {
+                AutostartCommand::Install { json } => (
+                    wiring::autostart_install(&[
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    ]),
+                    json,
+                ),
+                AutostartCommand::Status { json } => (
+                    Ok(json!({
+                        "installed": wiring::autostart_unit_path().exists(),
+                        "unit": wiring::autostart_unit_path().to_string_lossy(),
+                    })),
+                    json,
+                ),
+                AutostartCommand::Remove { json } => (wiring::autostart_remove(), json),
             };
-            // TODO(bridge-device): systemd --user unit write/inspect/remove
-            // (never runs systemctl; prints the two commands instead).
-            wiring::todo_error("bridge-device", &format!("device autostart {action}"))
+            match result {
+                Ok(value) => {
+                    print_value(&value, json);
+                    0
+                }
+                Err(code) => {
+                    eprintln!("error: {code}");
+                    1
+                }
+            }
         }
         DeviceCommand::Register { yes, json } => {
-            let _ = (yes, json);
-            // TODO(bridge-device): legacy local registration state.
-            wiring::todo_error("bridge-device", "device register")
+            if !yes {
+                eprintln!("error: --yes is required for local registration");
+                return 1;
+            }
+            match wiring::device_register_local() {
+                Ok(value) => {
+                    print_value(&value, json);
+                    0
+                }
+                Err(code) => {
+                    eprintln!("error: {code}");
+                    1
+                }
+            }
         }
     }
 }
@@ -777,6 +816,7 @@ fn run(cli: Cli) -> i32 {
         Command::Tool { command } => cmd_tool(command),
         Command::Hook { command } => cmd_hook(command),
         Command::Automation { command } => cmd_automation(command),
+        Command::Bridge => wiring::run_bridge_stdio(),
         Command::Device { command } => cmd_device(command),
     }
 }

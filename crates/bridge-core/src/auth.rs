@@ -164,7 +164,7 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
-    fn get<'a>(creds: &'a [Credential], kind: EngineKind) -> &'a Credential {
+    fn get(creds: &[Credential], kind: EngineKind) -> &Credential {
         creds.iter().find(|c| c.kind == kind).unwrap()
     }
 

@@ -266,7 +266,7 @@ impl DeviceTools {
                 .map_err(|_| ToolError("spawn_failed"))?;
             let pid = child.id();
             let stdin = child.stdin.take();
-            for stream in [
+            for mut s in [
                 child
                     .stdout
                     .take()
@@ -275,23 +275,24 @@ impl DeviceTools {
                     .stderr
                     .take()
                     .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-            ] {
-                if let Some(mut s) = stream {
-                    let out2 = output.clone();
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 8192];
-                        loop {
-                            match s.read(&mut buf).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    let mut o = out2.lock().unwrap();
-                                    let room = SHELL_OUTPUT_CAP.saturating_sub(o.len());
-                                    o.extend_from_slice(&buf[..n.min(room)]);
-                                }
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let out2 = output.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut o = out2.lock().unwrap();
+                                let room = SHELL_OUTPUT_CAP.saturating_sub(o.len());
+                                o.extend_from_slice(&buf[..n.min(room)]);
                             }
                         }
-                    });
-                }
+                    }
+                });
             }
             shells.insert(
                 id.clone(),

@@ -7,6 +7,7 @@
 //!   approval_instructions, operator-controlled, fail-closed defaults
 //!   (paused=false, proactive_read_only=true, local_opt_in=true because
 //!   installing/running the bridge is the opt-in; it can be revoked).
+//!
 //! Corrections are timeline events attached to a task id.
 
 use std::fs;

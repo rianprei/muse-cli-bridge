@@ -342,3 +342,42 @@ and fingerprint-mismatch cases, secret-free audit assertions.
 CI: `.github/workflows/rust.yml` — fmt/clippy/test/release-size on
 push/PR to `main` + `rust-rewrite`; Python/Bun baseline jobs are
 conservative (non-blocking) until proven green on GitHub runners.
+
+## Status 2026-12-25 (coordinator integration)
+
+Rust workspace: 22,881 LOC across 6 crates. `cargo test --workspace`:
+127 passed (core 49, device 7, protocol 7, server 25, tui 32, cli 7).
+`cargo clippy --workspace --all-targets -- -D warnings`: clean.
+Release binary `target/release/muse-cli-bridge`: 8,907,384 bytes.
+Smoke-proven on the operator PC: `--help`, `doctor` (live engine health),
+`route --explain`, hidden `bridge` JSON-lines (ping/status/shutdown),
+`device status --json`, `device autostart status --json`, `tool list`
+(16 tools), MCP stdio initialize + tools/list.
+
+Done and tested: bridge-core; bridge-device 39 commands + framing/lock/
+dedupe; bridge-server HTTP (3 routes) + MCP (16 tools) + tools/hooks/
+automations; bridge-tui (fake transport + TestBackend); bridge-protocol
+official engine (fake-muse stream), CDP engine, router with fallback,
+Noise_XX handshake/transport roundtrip between local peers, 402-route
+table, TUI bridge 53 methods with validation/fixed errors; CLI exec/
+chat REPL/chat --pro (Rust TUI over `bridge`)/serve/device mode/
+approvals/approve/status/autostart/register (local).
+
+NOT done (explicit TODO in code, never fake success):
+- Noise gateway websocket exchange + chat/history/list native calls.
+  Blocker: Python auth uses curl_cffi Chrome TLS impersonation;
+  reqwest/rustls fingerprint differs, live proof pending with a
+  separate node id. `NoiseEngine::chat` returns fixed 503 meanwhile;
+  TUI read surfaces delegate to installed `muse-cli` subprocess.
+- Device gateway link: `device daemon/refresh/enroll` return explicit
+  TODO errors. Framing/commands exist; live registration not proven;
+  running Python daemon untouched.
+- Protobuf descriptor parity beyond the framing fields implemented.
+- TUI not yet proven in a real interactive terminal against the live
+  gateway; markdown/cards rendering is simplified.
+- Automation real command execution (digest-only store today).
+
+Python/Bun are NOT removed. Next step: live Noise gateway proof with a
+separate node id (auth fingerprint check first), then device link
+registration proof, then flip remaining rows and only then remove
+Python/Bun in the final parity commit.

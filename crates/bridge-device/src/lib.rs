@@ -153,6 +153,8 @@ pub(crate) struct ShellState {
     pub exit_code: Option<i32>,
 }
 
+type ReadCache = HashMap<PathBuf, (i64, u64, Vec<u8>)>;
+
 pub struct DeviceTools {
     pub(crate) roots: Vec<PathBuf>,
     pub(crate) approval_mode: ApprovalMode,
@@ -162,7 +164,7 @@ pub struct DeviceTools {
     pub(crate) next_shell: AtomicU64,
     pub(crate) started: Instant,
     pub(crate) paused: AtomicBool,
-    pub(crate) cache: Mutex<HashMap<PathBuf, (i64, u64, Vec<u8>)>>,
+    pub(crate) cache: Mutex<ReadCache>,
     pub(crate) cache_hits: AtomicU64,
     pub(crate) cache_misses: AtomicU64,
 }

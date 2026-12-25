@@ -25,7 +25,9 @@ pub use approval::{
     ApprovalMode,
 };
 pub use auth::{discover_credentials, discover_credentials_with, Credential};
-pub use doctor::{credential_health, doctor_line, doctor_report, with_credential_status};
+pub use doctor::{
+    credential_health, doctor_line, doctor_report, doctor_report_with, with_credential_status,
+};
 pub use errors::{BridgeError, ErrorKind, Result};
 pub use models::{
     ChatRequest, Chunk, ChunkKind, ChunkStream, Engine, EngineKind, Health, HealthStatus,

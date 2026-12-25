@@ -130,7 +130,7 @@ fn first_uint(fields: &HashMap<u64, Vec<FieldValue>>, number: u64, default: u64)
         _ => default,
     }
 }
-fn first_bytes<'a>(fields: &'a HashMap<u64, Vec<FieldValue>>, number: u64) -> Option<&'a [u8]> {
+fn first_bytes(fields: &HashMap<u64, Vec<FieldValue>>, number: u64) -> Option<&[u8]> {
     match fields.get(&number).and_then(|v| v.first()) {
         Some(FieldValue::Bytes(b)) => Some(b),
         _ => None,
@@ -151,7 +151,7 @@ pub fn encode_transport_frame(
     count: u64,
     chunk: &[u8],
 ) -> FResult<Vec<u8>> {
-    if count < 1 || count > MAX_CHUNKS || index >= count {
+    if !(1..=MAX_CHUNKS).contains(&count) || index >= count {
         return Err(FrameError("invalid_frame"));
     }
     if chunk.len() > MAX_CHUNK_BYTES {
@@ -196,7 +196,7 @@ pub fn encode_service(service: u64, frame: &[u8], chunk_id: Option<u64>) -> FRes
     if record.len() > MAX_CHUNK_BYTES * MAX_CHUNKS as usize {
         return Err(FrameError("record_too_large"));
     }
-    let count = ((record.len() + MAX_CHUNK_BYTES - 1) / MAX_CHUNK_BYTES).max(1) as u64;
+    let count = record.len().div_ceil(MAX_CHUNK_BYTES).max(1) as u64;
     let ident = chunk_id.unwrap_or_else(new_chunk_id);
     (0..count)
         .map(|i| {

@@ -212,6 +212,6 @@ fn async_stream(
     )
 }
 
-pub fn collect_chunks(stream: ChunkStream) -> impl std::future::Future<Output = Vec<Chunk>> {
-    async move { stream.filter_map(|r| async move { r.ok() }).collect().await }
+pub async fn collect_chunks(stream: ChunkStream) -> Vec<Chunk> {
+    stream.filter_map(|r| async move { r.ok() }).collect().await
 }
