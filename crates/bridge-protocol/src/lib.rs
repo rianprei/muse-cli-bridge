@@ -1,10 +1,10 @@
 //! bridge-protocol — engines, router, Noise gateway client and the
 //! JSON-lines TUI bridge (53 methods).
 //!
-//! Honest status: official + CDP engines and the router are real;
-//! the Noise gateway websocket exchange is not yet live-proven in Rust
-//! (TLS fingerprint blocker, see `noise` module docs) and returns fixed
-//! errors instead of faking replies.
+//! Official + CDP engines, the router and the Noise gateway client
+//! (HTTPS auth, websocket, Noise XX handshake, protobuf envelopes,
+//! chat/history/lists) are implemented in Rust; live evidence is
+//! recorded in docs/rust-parity.md only after a real gateway exchange.
 
 pub mod cdp;
 pub mod methods;
@@ -16,7 +16,7 @@ pub mod tui_bridge;
 
 pub use cdp::CdpEngine;
 pub use methods::METHODS;
-pub use noise::NoiseEngine;
+pub use noise::{LiveReport, NoiseClient, NoiseClientConfig, NoiseEngine};
 pub use official::OfficialEngine;
 pub use router::Router;
 pub use tui_bridge::TuiBridge;

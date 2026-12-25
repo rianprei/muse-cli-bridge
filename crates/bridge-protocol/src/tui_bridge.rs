@@ -3,12 +3,12 @@
 //! Implemented in Rust: validation + fixed errors, ping/shutdown/status,
 //! send/new_chat via the router, workflow/agent methods via bridge-core,
 //! raw route lookup, event_log/replay via the core event log.
-//! Read surfaces that need the live gateway (sessions/open/history/feed/
-//! goals/ideas/tasks/email/files/...) delegate to the installed `muse-cli`
-//! subprocess with an allowlisted argv mapping — the same delegation the
-//! Python bridge used — and return a fixed error when it is absent.
-//! TODO: replace delegation with native Noise gateway calls once the
-//! gateway exchange is live-proven (see noise.rs).
+//! Read/write surfaces that need the live gateway run natively over
+//! the Noise client (see noise.rs) with a route mapping; methods with
+//! no native route yet (connect/login/files/download/watch/seen/wake/
+//! export) delegate to the installed `muse-cli` subprocess with an
+//! allowlisted argv mapping, and a native failure falls back to that
+//! delegation before returning a fixed error.
 
 use std::sync::Arc;
 
@@ -110,6 +110,63 @@ impl<E: Engine + 'static> TuiBridge<E> {
                 .unwrap_or_else(|_| json!({"error": "invalid_upstream_json"})),
             _ => json!({"error": "upstream_unavailable"}),
         }
+    }
+
+    /// Native Noise route for a TUI method, when one exists.
+    fn native_route(method: &str, params: &Value) -> Option<(&'static str, Value)> {
+        let id = params.get("id").cloned().unwrap_or(Value::Null);
+        let sid = params.get("session_id").cloned().unwrap_or(Value::Null);
+        let route = match method {
+            "sessions" => ("sessions.list", json!({})),
+            "open" | "history" => (
+                "chat.history",
+                json!({"limit": params.get("limit").cloned().unwrap_or(json!(50)), "session_id": sid}),
+            ),
+            "feed" => ("feed.list", json!({})),
+            "feed_prompt" => ("feed.prompt.get", json!({})),
+            "goals" => ("goals.list", json!({})),
+            "goal" => ("goals.get", json!({"id": id})),
+            "ideas" => ("ideas.list", json!({})),
+            "idea" => ("api.idea-cards.detail", json!({"ideaCardId": id})),
+            "idea_exec" => ("api.idea-cards.execute", json!({"ideaCardId": id})),
+            "tasks" => ("tasks.list", json!({})),
+            "task_runs" => ("tasks.runs", json!({})),
+            "task_run" => ("tasks.run", json!({"job_id": id})),
+            "email" => ("email.threads.list", json!({})),
+            "email_thread" => ("email.threads.get", json!({"thread_id": id})),
+            "voices" => ("voice.catalog", json!({})),
+            "voice" => ("voice.active_voice", json!({})),
+            "peers" => ("peers.status", json!({})),
+            "unread" => ("chat.unread_count", json!({})),
+            "session_start" => ("session.start", json!({})),
+            "session_rename" => (
+                "session.rename",
+                json!({"session_id": sid, "name": params.get("name").cloned().unwrap_or(Value::Null)}),
+            ),
+            "session_pin" => ("session.pin", json!({"session_id": sid})),
+            "session_unpin" => ("session.unpin", json!({"session_id": sid})),
+            "session_archive" => ("session.archive", json!({"session_id": sid})),
+            "session_unarchive" => ("session.unarchive", json!({"session_id": sid})),
+            "session_delete" => ("session.delete", json!({"session_id": sid})),
+            _ => return None,
+        };
+        Some(route)
+    }
+
+    async fn native_or_delegate(&self, method: &str, params: &Value) -> Value {
+        if let Some((route, body)) = Self::native_route(method, params) {
+            match self.noise.raw(route, body).await {
+                Ok(value) => return value,
+                Err(native_error) => {
+                    let delegated = self.delegate(method, params).await;
+                    if delegated.get("error").is_none() {
+                        return delegated;
+                    }
+                    return json!({"error": native_error});
+                }
+            }
+        }
+        self.delegate(method, params).await
     }
 
     pub async fn handle(&mut self, method: &str, params: &Value) -> Value {
@@ -218,7 +275,7 @@ impl<E: Engine + 'static> TuiBridge<E> {
                 Ok(path) => json!({"path": path.to_string_lossy()}),
                 Err(e) => json!({"error": e.to_string()}),
             },
-            _ => self.delegate(method, params).await,
+            _ => self.native_or_delegate(method, params).await,
         }
     }
 

@@ -1,28 +1,36 @@
-//! Noise personal-agent gateway client.
+//! Noise personal-agent gateway client (live Rust implementation).
 //!
-//! Implemented and offline-tested here: route table (402 vendored routes),
-//! Noise_XX_25519_AESGCM_SHA256 handshake + transport via `snow`, HTTPS
-//! auth flow shape (session -> auth/check -> hatch/token -> wake) with
-//! status-only errors, VM-asleep detection and vm_id cache (0600).
+//! Wire protocol mirrors `src/muse_cli_bridge/engines/noise.py`: HTTPS
+//! auth (api/session -> auth/check -> hatch/token, VM wake when
+//! suspended), `Noise_XX_25519_AESGCM_SHA256` over a websocket, and
+//! protobuf envelopes from the vendored descriptors in `assets/`
+//! (desc0 = ingress_rev_proxy.NoiseTransportFrame, desc1 = hatch.noise.*).
+//! The prost structs mirror those descriptors field-for-field;
+//! golden-frame tests pin the encoding.
 //!
-//! TODO(blocker, needs live proof with a separate node id): the full
-//! websocket gateway exchange. Python authenticates with curl_cffi Chrome
-//! TLS impersonation; reqwest/rustls has a different TLS fingerprint, so
-//! the auth endpoints may reject it. `NoiseEngine::chat` therefore returns
-//! a fixed 503 error chunk until the live exchange is proven — it never
-//! fakes a reply. No cookie/token value is logged or put in an error.
+//! No cookie, token or secret value is ever logged, returned in an
+//! error, or placed in a `Health.detail` string. Errors carry only a
+//! fixed code or an HTTP status.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bridge_core::models::ChunkStream;
 use bridge_core::{
     discover_credentials, ChatRequest, Chunk, ChunkKind, Engine, Health, HealthStatus,
 };
+use futures::{SinkExt, StreamExt};
+use prost::Message;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 pub const GATEWAY_WS_URL: &str = "wss://hatch.metaaivm.com/v1/noise";
 pub const SESSION_ENDPOINT: &str = "https://muse.ai/api/session";
@@ -31,6 +39,17 @@ pub const HATCH_TOKEN_ENDPOINT: &str = "https://muse.ai/api/hatch/token";
 pub const WAKE_ENDPOINT: &str = "https://muse.ai/api/hatch/vm/wake";
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 pub const WAKE_DELAYS_S: [f64; 3] = [1.0, 2.0, 3.0];
+pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36";
+const DEFAULT_TIMEOUT_S: f64 = 30.0;
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WAKE_POST_TIMEOUT: Duration = Duration::from_secs(8);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+const CHAT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+const CHAT_STREAM_INTERVAL: Duration = Duration::from_millis(400);
+const CHAT_STREAM_IDLE: Duration = Duration::from_secs(6);
+const MAX_CONNECT_ATTEMPTS: usize = WAKE_DELAYS_S.len() + 1;
+const MAX_WAKE_ATTEMPTS: usize = MAX_CONNECT_ATTEMPTS;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Route {
@@ -47,8 +66,11 @@ pub struct Route {
     pub request_timeout_ms: Option<u64>,
     #[serde(default, rename = "maxResponseBytes")]
     pub max_response_bytes: Option<u64>,
+    #[serde(default, rename = "requestBody")]
+    pub request_body: Option<String>,
+    #[serde(default, rename = "streamMode")]
+    pub stream_mode: Option<String>,
 }
-
 pub fn routes() -> &'static [Route] {
     static ROUTES: OnceLock<Vec<Route>> = OnceLock::new();
     ROUTES.get_or_init(|| {
@@ -58,7 +80,7 @@ pub fn routes() -> &'static [Route] {
 pub fn route_for(method: &str) -> Option<&'static Route> {
     routes().iter().find(|r| r.method == method)
 }
-pub fn service_id(service: &str) -> Option<u64> {
+pub fn service_id(service: &str) -> Option<i32> {
     match service {
         "daemon" => Some(0),
         "sentinel" => Some(1),
@@ -80,46 +102,170 @@ pub fn logical_route(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+fn real_method(method: &str) -> &str {
+    logical_route(method).unwrap_or(method)
+}
 
-/// One Noise XX peer (initiator or responder) over in-memory messages.
-/// The gateway transport will drive the same state machine over websocket
-/// binary frames once live proof lands.
+// --- protobuf envelopes (mirror assets/desc0.bin + desc1.bin) ----------------
+#[derive(Clone, PartialEq, Message)]
+pub struct NoiseTransportFrame {
+    #[prost(int64, tag = "1")]
+    pub chunk_id: i64,
+    #[prost(uint32, tag = "2")]
+    pub chunk_index: u32,
+    #[prost(uint32, tag = "3")]
+    pub total_chunks: u32,
+    #[prost(bytes = "vec", tag = "4")]
+    pub payload: Vec<u8>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ServiceRequest {
+    #[prost(int32, tag = "1")]
+    pub service: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: Vec<u8>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ServiceResponse {
+    #[prost(bytes = "vec", tag = "1")]
+    pub payload: Vec<u8>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Header {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ApplicationRequest {
+    #[prost(string, tag = "1")]
+    pub verb: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(message, repeated, tag = "3")]
+    pub headers: Vec<Header>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub body: Vec<u8>,
+    #[prost(bool, tag = "5")]
+    pub end_body: bool,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ApplicationResponse {
+    #[prost(int32, tag = "1")]
+    pub status: i32,
+    #[prost(message, repeated, tag = "2")]
+    pub headers: Vec<Header>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub body: Vec<u8>,
+    #[prost(bool, tag = "4")]
+    pub end_body: bool,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct BodyChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub end_body: bool,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Reset {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub reason: String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ServiceFrame {
+    #[prost(int64, tag = "1")]
+    pub stream_id: i64,
+    #[prost(oneof = "service_frame::Kind", tags = "2, 3, 4, 5")]
+    pub kind: Option<service_frame::Kind>,
+}
+pub mod service_frame {
+    use super::{ApplicationRequest, ApplicationResponse, BodyChunk, Reset};
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Kind {
+        #[prost(message, tag = "2")]
+        Request(ApplicationRequest),
+        #[prost(message, tag = "3")]
+        Response(ApplicationResponse),
+        #[prost(message, tag = "4")]
+        BodyChunk(BodyChunk),
+        #[prost(message, tag = "5")]
+        Reset(Reset),
+    }
+}
+pub fn frame_payload(
+    chunk_id: i64,
+    chunk_index: u32,
+    total_chunks: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    NoiseTransportFrame {
+        chunk_id,
+        chunk_index,
+        total_chunks,
+        payload: payload.to_vec(),
+    }
+    .encode_to_vec()
+}
+pub fn reassemble_chunk(
+    chunks: &mut HashMap<i64, HashMap<u32, Vec<u8>>>,
+    chunk_id: i64,
+    chunk_index: u32,
+    total_chunks: u32,
+    payload: Vec<u8>,
+) -> Option<Vec<u8>> {
+    if total_chunks <= 1 {
+        return Some(payload);
+    }
+    chunks
+        .entry(chunk_id)
+        .or_default()
+        .insert(chunk_index, payload);
+    let complete = chunks
+        .get(&chunk_id)
+        .is_some_and(|parts| (0..total_chunks).all(|i| parts.contains_key(&i)));
+    if complete {
+        let parts = chunks.remove(&chunk_id).unwrap_or_default();
+        let mut joined = Vec::new();
+        for i in 0..total_chunks {
+            if let Some(part) = parts.get(&i) {
+                joined.extend_from_slice(part);
+            }
+        }
+        return Some(joined);
+    }
+    None
+}
+
+// --- Noise XX peer -------------------------------------------------------------
 pub struct NoisePeer {
     state: snow::HandshakeState,
-    transport: Option<snow::TransportState>,
 }
 impl NoisePeer {
-    pub fn initiator() -> Result<Self, String> {
+    fn build(initiator: bool) -> Result<Self, String> {
         let params: snow::params::NoiseParams = NOISE_PATTERN
             .parse()
             .map_err(|_| "noise_params".to_string())?;
         let keypair = snow::Builder::new(params.clone())
             .generate_keypair()
             .map_err(|_| "noise_init".to_string())?;
-        let state = snow::Builder::new(params)
-            .local_private_key(&keypair.private)
-            .build_initiator()
-            .map_err(|_| "noise_init".to_string())?;
-        Ok(Self {
-            state,
-            transport: None,
-        })
+        let builder = snow::Builder::new(params).local_private_key(&keypair.private);
+        let state = if initiator {
+            builder.build_initiator()
+        } else {
+            builder.build_responder()
+        }
+        .map_err(|_| "noise_init".to_string())?;
+        Ok(Self { state })
+    }
+    pub fn initiator() -> Result<Self, String> {
+        Self::build(true)
     }
     pub fn responder() -> Result<Self, String> {
-        let params: snow::params::NoiseParams = NOISE_PATTERN
-            .parse()
-            .map_err(|_| "noise_params".to_string())?;
-        let keypair = snow::Builder::new(params.clone())
-            .generate_keypair()
-            .map_err(|_| "noise_init".to_string())?;
-        let state = snow::Builder::new(params)
-            .local_private_key(&keypair.private)
-            .build_responder()
-            .map_err(|_| "noise_init".to_string())?;
-        Ok(Self {
-            state,
-            transport: None,
-        })
+        Self::build(false)
     }
     pub fn write_handshake(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; 65535];
@@ -128,7 +274,6 @@ impl NoisePeer {
             .write_message(payload, &mut buf)
             .map_err(|_| "noise_handshake".to_string())?;
         buf.truncate(n);
-        self.maybe_finish();
         Ok(buf)
     }
     pub fn read_handshake(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
@@ -138,14 +283,7 @@ impl NoisePeer {
             .read_message(message, &mut buf)
             .map_err(|_| "noise_handshake".to_string())?;
         buf.truncate(n);
-        self.maybe_finish();
         Ok(buf)
-    }
-    fn maybe_finish(&mut self) {
-        if self.state.is_handshake_finished() && self.transport.is_none() {
-            // snow consumes the handshake state; rebuild via into_transport_mode
-            // is not possible through &mut, so callers use `finish` below.
-        }
     }
     pub fn is_finished(&self) -> bool {
         self.state.is_handshake_finished()
@@ -158,7 +296,6 @@ impl NoisePeer {
         Ok(NoiseTransport { state: transport })
     }
 }
-
 pub struct NoiseTransport {
     state: snow::TransportState,
 }
@@ -183,11 +320,107 @@ impl NoiseTransport {
     }
 }
 
+// --- cookies -------------------------------------------------------------------
+pub fn load_cookies(path: &Path) -> Result<String, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|_| "cookie file could not be read".to_string())?;
+    let raw = text.trim();
+    if raw.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+            if let Some(obj) = parsed.as_object() {
+                let values = obj
+                    .get("cookies")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or(obj);
+                if values
+                    .get("hatch_sess")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    let parts: Vec<String> = values
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
+                        .collect();
+                    return Ok(parts.join("; "));
+                }
+            }
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut jar_rows = false;
+    for line in text.lines() {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let columns: Vec<&str> = line.split('\t').collect();
+        if columns.len() >= 7 {
+            jar_rows = true;
+            let domain = columns[0].to_lowercase();
+            if domain == "muse.ai" || domain == ".muse.ai" {
+                parts.push(format!("{}={}", columns[5], columns[6]));
+            }
+        }
+    }
+    if parts
+        .iter()
+        .any(|p| p.split('=').next() == Some("hatch_sess"))
+    {
+        return Ok(parts.join("; "));
+    }
+    if !jar_rows && raw.contains("hatch_sess=") {
+        for line in raw.lines() {
+            let line = line.trim();
+            if !line.is_empty()
+                && !line.starts_with('#')
+                && line.contains('=')
+                && line.contains("hatch_sess=")
+            {
+                return Ok(raw.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    Err("cookie file has no usable hatch_sess cookie".into())
+}
+pub fn cookie_keys(path: &Path) -> BTreeSet<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    let mut keys = BTreeSet::new();
+    if text.trim_start().starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+            if let Some(obj) = parsed.as_object() {
+                let values = obj
+                    .get("cookies")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or(obj);
+                keys.extend(values.keys().cloned());
+            }
+        }
+    }
+    for line in text.lines() {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let columns: Vec<&str> = line.split('\t').collect();
+        if columns.len() >= 7 {
+            let domain = columns[0].to_lowercase();
+            if domain == "muse.ai" || domain == ".muse.ai" {
+                keys.insert(columns[5].to_string());
+            }
+        } else if let Some((key, _)) = line.split_once('=') {
+            keys.insert(key.trim().to_string());
+        }
+    }
+    keys
+}
+
+// --- vm id cache -----------------------------------------------------------------
 pub fn vm_asleep_error(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("502") || lower.contains("refused websocket upgrade")
 }
-
 pub fn vm_state_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_default()
@@ -223,7 +456,7 @@ pub fn remember_vm_id(vm_id: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -232,33 +465,80 @@ pub fn remember_vm_id(vm_id: &str) {
         .open(&path)
     {
         let _ = writeln!(f, "{}", vm_id.trim());
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
 }
 
-/// Auth flow shape with status-only errors. Cookie/token values stay in
-/// memory and are never returned except the hatch token to the caller.
+// --- HTTPS auth ------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct AuthEndpoints {
+    pub session: String,
+    pub auth_check: String,
+    pub hatch_token: String,
+    pub wake: String,
+}
+impl Default for AuthEndpoints {
+    fn default() -> Self {
+        Self {
+            session: SESSION_ENDPOINT.into(),
+            auth_check: AUTH_CHECK_ENDPOINT.into(),
+            hatch_token: HATCH_TOKEN_ENDPOINT.into(),
+            wake: WAKE_ENDPOINT.into(),
+        }
+    }
+}
+#[derive(Default)]
+struct AuthState {
+    access_token: Option<String>,
+    wake_count: usize,
+}
+/// Status-only evidence from one auth run (never values).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthReport {
+    pub session_status: Option<u16>,
+    pub auth_check_status: Option<u16>,
+    pub hatch_token_status: Option<u16>,
+    pub wake_status: Option<u16>,
+    pub vm_id_present: bool,
+}
 pub struct NoiseAuth {
     client: reqwest::Client,
+    endpoints: AuthEndpoints,
+    state: Mutex<AuthState>,
+    report: Mutex<AuthReport>,
 }
 impl NoiseAuth {
     pub fn new() -> Self {
+        Self::with_endpoints(AuthEndpoints::default())
+    }
+    pub fn with_endpoints(endpoints: AuthEndpoints) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(AUTH_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
+            endpoints,
+            state: Mutex::new(AuthState::default()),
+            report: Mutex::new(AuthReport::default()),
         }
+    }
+    pub async fn report(&self) -> AuthReport {
+        self.report.lock().await.clone()
     }
     fn headers(cookies: &str, access_token: Option<&str>) -> reqwest::header::HeaderMap {
         let mut h = reqwest::header::HeaderMap::new();
-        let mut set = |k: &str, v: &str| {
+        let mut set = |k: &'static str, v: &str| {
             if let Ok(val) = reqwest::header::HeaderValue::from_str(v) {
-                h.insert(
-                    reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                    val,
-                );
+                h.insert(k, val);
             }
         };
-        set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36");
+        set("User-Agent", UA);
         set("Referer", "https://muse.ai/");
         set("Origin", "https://muse.ai");
+        set("Sec-Fetch-Site", "same-origin");
+        set("Sec-Fetch-Mode", "cors");
+        set("Sec-Fetch-Dest", "empty");
         set("Accept", "application/json");
         set("Content-Type", "application/json");
         set("Cookie", cookies);
@@ -267,15 +547,16 @@ impl NoiseAuth {
         }
         h
     }
-    pub async fn session_vm_id(&self, cookies: &str) -> Result<String, String> {
+    async fn fetch_session(&self, cookies: &str) -> Result<String, String> {
         let resp = self
             .client
-            .get(SESSION_ENDPOINT)
+            .get(&self.endpoints.session)
             .headers(Self::headers(cookies, None))
             .send()
             .await
             .map_err(|_| "api/session transport".to_string())?;
         let status = resp.status().as_u16();
+        self.report.lock().await.session_status = Some(status);
         if status != 200 {
             return Err(format!("api/session status={status}"));
         }
@@ -283,11 +564,122 @@ impl NoiseAuth {
             .json()
             .await
             .map_err(|_| "api/session returned non-JSON".to_string())?;
-        Ok(info
+        let vm_id = info
             .get("vm_id")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .to_string())
+            .to_string();
+        self.report.lock().await.vm_id_present = !vm_id.is_empty();
+        Ok(vm_id)
+    }
+    pub async fn session_vm_id(&self, cookies: &str) -> Result<String, String> {
+        self.fetch_session(cookies).await
+    }
+    async fn ensure_access_token(&self, cookies: &str) -> Result<String, String> {
+        if let Some(token) = self.state.lock().await.access_token.clone() {
+            return Ok(token);
+        }
+        let resp = self
+            .client
+            .post(&self.endpoints.auth_check)
+            .headers(Self::headers(cookies, None))
+            .body("")
+            .send()
+            .await
+            .map_err(|_| "auth/check transport".to_string())?;
+        let status = resp.status().as_u16();
+        self.report.lock().await.auth_check_status = Some(status);
+        if status != 200 {
+            return Err(format!("auth/check status={status}"));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| "auth/check returned no access token".to_string())?;
+        let token = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "auth/check returned no access token".to_string())?
+            .to_string();
+        self.state.lock().await.access_token = Some(token.clone());
+        Ok(token)
+    }
+    async fn wake_vm(&self, vm_id: &str, cookies: &str) -> bool {
+        let access_token = {
+            let mut state = self.state.lock().await;
+            if state.access_token.is_none() || state.wake_count >= MAX_WAKE_ATTEMPTS {
+                return false;
+            }
+            state.wake_count += 1;
+            state.access_token.clone().unwrap_or_default()
+        };
+        let resp = self
+            .client
+            .post(&self.endpoints.wake)
+            .headers(Self::headers(cookies, Some(&access_token)))
+            .timeout(WAKE_POST_TIMEOUT)
+            .json(&json!({"vm_id": vm_id, "retry_count": 0}))
+            .send()
+            .await;
+        match resp {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                self.report.lock().await.wake_status = Some(status);
+                status == 200
+            }
+            Err(_) => false,
+        }
+    }
+    /// Return (vm_id, hatch_token). Errors carry status only.
+    pub async fn authenticate(
+        &self,
+        cookies: &str,
+        explicit_vm_id: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let mut vm_id = self.fetch_session(cookies).await?;
+        if vm_id.is_empty() {
+            let known = known_vm_id(explicit_vm_id);
+            if known.is_empty() {
+                return Err("gateway status=-1".into());
+            }
+            self.ensure_access_token(cookies).await?;
+            if !self.wake_vm(&known, cookies).await {
+                return Err("gateway status=-1".into());
+            }
+            vm_id = self.fetch_session(cookies).await?;
+            if vm_id.is_empty() {
+                return Err("gateway status=-1".into());
+            }
+        }
+        let access_token = self.ensure_access_token(cookies).await?;
+        let resp = self
+            .client
+            .post(&self.endpoints.hatch_token)
+            .headers(Self::headers(cookies, Some(&access_token)))
+            .json(&json!({
+                "vmAddress": format!("wss://{vm_id}.metaaivm.com/"),
+                "vmName": vm_id,
+            }))
+            .send()
+            .await
+            .map_err(|_| "hatch/token transport".to_string())?;
+        let status = resp.status().as_u16();
+        self.report.lock().await.hatch_token_status = Some(status);
+        if status != 200 {
+            return Err(format!("hatch/token status={status}"));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| "hatch/token returned no token".to_string())?;
+        let token = body
+            .get("token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "hatch/token returned no token".to_string())?
+            .to_string();
+        Ok((vm_id, token))
     }
 }
 impl Default for NoiseAuth {
@@ -296,8 +688,850 @@ impl Default for NoiseAuth {
     }
 }
 
+// --- gateway connection ------------------------------------------------------------
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+fn scalar_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => value.to_string(),
+    }
+}
+fn query_string(query: &Value) -> String {
+    let Some(obj) = query.as_object() else {
+        return String::new();
+    };
+    let mut pairs: Vec<String> = Vec::new();
+    for (key, value) in obj {
+        match value {
+            Value::Null => {}
+            Value::Array(items) => {
+                for item in items {
+                    pairs.push(format!(
+                        "{}={}",
+                        percent_encode(key),
+                        percent_encode(&scalar_string(item))
+                    ));
+                }
+            }
+            _ => pairs.push(format!(
+                "{}={}",
+                percent_encode(key),
+                percent_encode(&scalar_string(value))
+            )),
+        }
+    }
+    pairs.join("&")
+}
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+struct GatewayConnection {
+    ws: WsStream,
+    noise: NoiseTransport,
+    stream: i64,
+    chunks: HashMap<i64, HashMap<u32, Vec<u8>>>,
+}
+impl GatewayConnection {
+    async fn send_envelope(&mut self, service: i32, frame_bytes: &[u8]) -> Result<(), String> {
+        let outer = ServiceRequest {
+            service,
+            payload: frame_bytes.to_vec(),
+        };
+        let chunk_id = uuid::Uuid::new_v4().as_u128() as i64;
+        let frame = frame_payload(chunk_id, 0, 1, &outer.encode_to_vec());
+        let ciphertext = self.noise.encrypt(&frame)?;
+        tokio::time::timeout(
+            IO_TIMEOUT,
+            self.ws.send(WsMessage::Binary(ciphertext.into())),
+        )
+        .await
+        .map_err(|_| "gateway write timed out".to_string())?
+        .map_err(|_| "gateway write failed".to_string())
+    }
+    async fn read_service_frame(&mut self, deadline: Instant) -> Result<ServiceFrame, String> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("gateway response timed out".into());
+            }
+            let message = tokio::time::timeout(remaining, self.ws.next())
+                .await
+                .map_err(|_| "gateway response timed out".to_string())?
+                .ok_or_else(|| "gateway closed".to_string())?
+                .map_err(|_| "gateway recv failed".to_string())?;
+            let data = match message {
+                WsMessage::Binary(data) => data.to_vec(),
+                WsMessage::Ping(data) => {
+                    let _ = self.ws.send(WsMessage::Pong(data)).await;
+                    continue;
+                }
+                WsMessage::Pong(_) => continue,
+                WsMessage::Close(_) => return Err("gateway closed".into()),
+                _ => continue,
+            };
+            let plaintext = self.noise.decrypt(&data)?;
+            let transport_frame = NoiseTransportFrame::decode(plaintext.as_slice())
+                .map_err(|_| "gateway frame decode".to_string())?;
+            let Some(payload) = reassemble_chunk(
+                &mut self.chunks,
+                transport_frame.chunk_id,
+                transport_frame.chunk_index,
+                transport_frame.total_chunks,
+                transport_frame.payload,
+            ) else {
+                continue;
+            };
+            let response = ServiceResponse::decode(payload.as_slice())
+                .map_err(|_| "gateway response decode".to_string())?;
+            return ServiceFrame::decode(response.payload.as_slice())
+                .map_err(|_| "gateway service frame decode".to_string());
+        }
+    }
+}
+impl GatewayConnection {
+    async fn open(
+        &mut self,
+        method: &str,
+        body: Option<&Value>,
+        query: Option<&Value>,
+    ) -> Result<i64, String> {
+        let real = real_method(method);
+        let route = route_for(real).ok_or_else(|| "unknown_route".to_string())?;
+        let mut path = route.path.clone().unwrap_or_default();
+        if path.contains('{') {
+            if let Some(obj) = body.and_then(|b| b.as_object()) {
+                for (key, value) in obj {
+                    let placeholder = format!("{{{key}}}");
+                    if path.contains(&placeholder) {
+                        path = path.replace(&placeholder, &percent_encode(&scalar_string(value)));
+                    }
+                }
+            }
+        }
+        if let Some(query) = query {
+            let qs = query_string(query);
+            if !qs.is_empty() {
+                path.push(if path.contains('?') { '&' } else { '?' });
+                path.push_str(&qs);
+            }
+        }
+        let raw: Vec<u8> = if route.request_body.as_deref() == Some("empty") {
+            Vec::new()
+        } else {
+            match body {
+                None | Some(Value::Null) => Vec::new(),
+                Some(value) => serde_json::to_vec(value).unwrap_or_default(),
+            }
+        };
+        let mut headers = vec![Header {
+            key: "x-request-id".into(),
+            value: uuid::Uuid::new_v4().to_string(),
+        }];
+        if !raw.is_empty() {
+            headers.push(Header {
+                key: "content-type".into(),
+                value: "application/json".into(),
+            });
+        }
+        let request = ApplicationRequest {
+            verb: route.http.clone().unwrap_or_else(|| "GET".into()),
+            path,
+            headers,
+            body: raw,
+            end_body: true,
+        };
+        let stream_id = self.stream;
+        self.stream += 1;
+        let frame = ServiceFrame {
+            stream_id,
+            kind: Some(service_frame::Kind::Request(request)),
+        };
+        let service = service_id(route.service.as_deref().unwrap_or("daemon")).unwrap_or(0);
+        self.send_envelope(service, &frame.encode_to_vec()).await?;
+        Ok(stream_id)
+    }
+    async fn exchange(
+        &mut self,
+        method: &str,
+        body: Option<&Value>,
+        query: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + timeout;
+        let stream_id = self.open(method, body, query).await?;
+        let mut status: Option<i32> = None;
+        let mut done = false;
+        let mut chunks: Vec<u8> = Vec::new();
+        while !done && Instant::now() < deadline {
+            let frame = self.read_service_frame(deadline).await?;
+            if frame.stream_id != stream_id {
+                continue;
+            }
+            match frame.kind {
+                Some(service_frame::Kind::Response(resp)) => {
+                    status = Some(resp.status);
+                    if (200..300).contains(&resp.status) {
+                        chunks.extend_from_slice(&resp.body);
+                    }
+                    done = resp.end_body;
+                }
+                Some(service_frame::Kind::BodyChunk(chunk)) if status.is_some() => {
+                    if status.is_some_and(|s| (200..300).contains(&s)) {
+                        chunks.extend_from_slice(&chunk.data);
+                    }
+                    done = chunk.end_body;
+                }
+                Some(service_frame::Kind::Reset(_)) => return Err("gateway status=-1".into()),
+                _ => {}
+            }
+        }
+        match status {
+            None => Err("gateway response timed out".into()),
+            Some(s) if !(200..300).contains(&s) => Err(format!("gateway status={s}")),
+            Some(_) if !done => Err("gateway response timed out".into()),
+            Some(_) => Ok(chunks),
+        }
+    }
+    async fn request(
+        &mut self,
+        method: &str,
+        body: Option<&Value>,
+        query: Option<&Value>,
+    ) -> Result<Vec<u8>, String> {
+        let real = real_method(method);
+        let route = route_for(real);
+        let timeout_ms = route
+            .and_then(|r| r.request_timeout_ms)
+            .unwrap_or((DEFAULT_TIMEOUT_S * 1000.0) as u64);
+        let (body, query) = if route.and_then(|r| r.http.as_deref()) == Some("GET")
+            && body.is_some()
+            && query.is_none()
+        {
+            (None, body)
+        } else {
+            (body, query)
+        };
+        self.exchange(method, body, query, Duration::from_millis(timeout_ms))
+            .await
+    }
+}
+
+// --- reply mapping ---------------------------------------------------------------
+pub fn safe_seq(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                if i >= 0 {
+                    i
+                } else {
+                    0
+                }
+            } else if let Some(f) = n.as_f64() {
+                if f >= 0.0 && f.fract() == 0.0 {
+                    f as i64
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|i| *i >= 0)
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+fn json_body(raw: &[u8]) -> Result<Value, String> {
+    if raw.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(raw).map_err(|_| "gateway status=-1".to_string())
+}
+fn history_events(raw: &[u8]) -> Vec<Value> {
+    let Ok(parsed) = json_body(raw) else {
+        return Vec::new();
+    };
+    let result = parsed.get("result").cloned().unwrap_or(parsed);
+    result
+        .get("chat_events")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter(|i| i.is_object()).cloned().collect())
+        .unwrap_or_default()
+}
+fn assistant_event_text(event: &Value) -> Option<String> {
+    let payload = event.get("payload").cloned().unwrap_or(json!({}));
+    let legacy = event.get("event_name").and_then(|v| v.as_str()) == Some("message.assistant");
+    let compact = event.get("role").and_then(|v| v.as_str()) == Some("assistant")
+        && event
+            .get("text")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+    if !legacy && !compact {
+        return None;
+    }
+    for candidate in [
+        event.get("display_text"),
+        event.get("text"),
+        payload.get("display_text"),
+        payload.get("text"),
+        payload.get("content"),
+    ] {
+        if let Some(text) = candidate.and_then(|v| v.as_str()) {
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+pub fn reply_text(result: &Value) -> String {
+    let Some(obj) = result.as_object() else {
+        return String::new();
+    };
+    if let Some(body) = obj.get("body") {
+        if let Some(text) = body.as_str() {
+            return text.to_string();
+        }
+        if let Some(body) = body.as_object() {
+            for key in [
+                "text",
+                "reply",
+                "response",
+                "display_text",
+                "final",
+                "content",
+            ] {
+                if let Some(text) = body.get(key).and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        return text.to_string();
+                    }
+                }
+            }
+            if let Some(events) = body.get("chat_events").and_then(|v| v.as_array()) {
+                for event in events.iter().rev() {
+                    if let Some(text) = assistant_event_text(event) {
+                        return text;
+                    }
+                }
+            }
+        }
+    }
+    obj.get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+fn assistant_event_view(event: &Value, baseline: i64) -> Option<(String, bool, i64)> {
+    if event
+        .get("reply_to_message_id")
+        .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let payload = event.get("payload").cloned().unwrap_or(json!({}));
+    if payload
+        .get("reply_to_message_id")
+        .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let seq = safe_seq(event.get("seq"));
+    if seq <= baseline {
+        return None;
+    }
+    let legacy = event.get("event_name").and_then(|v| v.as_str()) == Some("message.assistant");
+    if !legacy && event.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        return None;
+    }
+    let mut text = String::new();
+    for source in [event, &payload] {
+        for key in ["display_text", "text"] {
+            if let Some(candidate) = source.get(key).and_then(|v| v.as_str()) {
+                if !candidate.is_empty() {
+                    text = candidate.to_string();
+                    break;
+                }
+            }
+        }
+        if !text.is_empty() {
+            break;
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .or_else(|| event.get("status").and_then(|v| v.as_str()));
+    let completed = status == Some("completed") || (!legacy && status.is_some());
+    Some((text, completed, seq))
+}
+fn assistant_event_reply(event: &Value, baseline: i64) -> Option<(String, i64)> {
+    let (text, completed, seq) = assistant_event_view(event, baseline)?;
+    if completed {
+        Some((text, seq))
+    } else {
+        None
+    }
+}
+fn reply_from_raw(raw: &[u8], baseline: i64) -> Option<(String, i64)> {
+    let parsed = json_body(raw).ok()?;
+    let mut holders = vec![parsed.clone()];
+    if let Some(result) = parsed.get("result") {
+        if result.is_object() {
+            holders.push(result.clone());
+        }
+    }
+    for holder in &holders {
+        if let Some(events) = holder.get("chat_events").and_then(|v| v.as_array()) {
+            let mut sorted: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
+            sorted.sort_by_key(|e| safe_seq(e.get("seq")));
+            for event in sorted {
+                if let Some(found) = assistant_event_reply(event, baseline) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    for holder in &holders {
+        if holder.get("chat_events").is_some_and(|v| v.is_array()) {
+            continue;
+        }
+        for wrapper in [holder.clone(), json!({"body": holder})] {
+            let text = reply_text(&wrapper);
+            if !text.is_empty() {
+                let seq = holder
+                    .get("body")
+                    .and_then(|b| b.get("seq"))
+                    .or_else(|| holder.get("seq"))
+                    .map(|v| safe_seq(Some(v)))
+                    .unwrap_or(0);
+                return Some((text, seq));
+            }
+        }
+    }
+    None
+}
+fn extract_list(result: &Value, keys: &[&str]) -> Vec<Value> {
+    let Some(body) = result.get("body") else {
+        return Vec::new();
+    };
+    if let Some(items) = body.as_array() {
+        return items.iter().filter(|i| i.is_object()).cloned().collect();
+    }
+    let Some(body) = body.as_object() else {
+        return Vec::new();
+    };
+    for key in keys {
+        if let Some(items) = body.get(*key).and_then(|v| v.as_array()) {
+            return items.iter().filter(|i| i.is_object()).cloned().collect();
+        }
+    }
+    if let Some(nested) = body.get("result") {
+        return extract_list(&json!({"body": nested}), keys);
+    }
+    Vec::new()
+}
+fn prompt_from(req: &ChatRequest) -> String {
+    for message in req.messages.iter().rev() {
+        if message.get("role").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        match message.get("content") {
+            Some(Value::String(text)) => return text.clone(),
+            Some(Value::Array(parts)) => {
+                let texts: Vec<String> = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Object(obj) => obj
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                return texts.join("\n");
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+fn activity_rows(raw: &[u8], since_ms: i64) -> Vec<Value> {
+    let Ok(parsed) = json_body(raw) else {
+        return Vec::new();
+    };
+    let result = parsed.get("result").cloned().unwrap_or(parsed);
+    let Some(days) = result.get("days").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for day in days {
+        let Some(items) = day.get("activities").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in items {
+            let ts = item.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+            let at_ms = chrono::DateTime::parse_from_rfc3339(&ts.replace('Z', "+00:00"))
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            if at_ms != 0 && at_ms < since_ms - 1000 {
+                continue;
+            }
+            let take = |key: &str, n: usize| {
+                item.get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(n)
+                    .collect::<String>()
+            };
+            rows.push(json!({
+                "type": take("type", 40),
+                "title": take("title", 300),
+                "status_title": take("status_title", 200),
+                "status": take("status", 40),
+                "at_ms": at_ms.to_string(),
+            }));
+            if rows.len() >= 6 {
+                return rows;
+            }
+        }
+    }
+    rows
+}
+
+// --- live client -------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct NoiseClientConfig {
+    pub cookie_path: PathBuf,
+    pub ws_url: String,
+    pub endpoints: AuthEndpoints,
+    pub vm_id: Option<String>,
+}
+impl NoiseClientConfig {
+    pub fn new(cookie_path: PathBuf) -> Self {
+        Self {
+            cookie_path,
+            ws_url: GATEWAY_WS_URL.into(),
+            endpoints: AuthEndpoints::default(),
+            vm_id: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveReport {
+    pub auth: AuthReport,
+    pub websocket_upgrade: bool,
+    pub noise_handshake: bool,
+    pub read_method: Option<String>,
+    pub read_status: Option<u16>,
+    pub chat_reply_present: bool,
+}
+pub struct NoiseClient {
+    config: NoiseClientConfig,
+    auth: NoiseAuth,
+    connection: Mutex<Option<GatewayConnection>>,
+    connect_lock: Mutex<()>,
+    report: Mutex<LiveReport>,
+}
+impl NoiseClient {
+    pub fn new(config: NoiseClientConfig) -> Self {
+        let auth = NoiseAuth::with_endpoints(config.endpoints.clone());
+        Self {
+            config,
+            auth,
+            connection: Mutex::new(None),
+            connect_lock: Mutex::new(()),
+            report: Mutex::new(LiveReport::default()),
+        }
+    }
+    pub async fn report(&self) -> LiveReport {
+        let mut report = self.report.lock().await.clone();
+        report.auth = self.auth.report().await;
+        report
+    }
+    async fn open_websocket(&self, url: &str) -> Result<WsStream, String> {
+        match tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(url)).await {
+            Ok(Ok((ws, _response))) => Ok(ws),
+            Ok(Err(err)) => {
+                // Error text can embed the URL (and hatch token): classify
+                // only, never propagate it.
+                let text = err.to_string();
+                if vm_asleep_error(&text) {
+                    Err("vm_asleep".into())
+                } else {
+                    Err("gateway status=-1".into())
+                }
+            }
+            Err(_) => Err("gateway connect timed out".into()),
+        }
+    }
+    pub async fn ensure_connected(&self) -> Result<(), String> {
+        if self.connection.lock().await.is_some() {
+            return Ok(());
+        }
+        let _guard = self.connect_lock.lock().await;
+        if self.connection.lock().await.is_some() {
+            return Ok(());
+        }
+        let cookies = load_cookies(&self.config.cookie_path)?;
+        let (vm_id, hatch_token) = self
+            .auth
+            .authenticate(&cookies, self.config.vm_id.as_deref())
+            .await?;
+        let effective_vm = self.config.vm_id.clone().unwrap_or_else(|| vm_id.clone());
+        let url = format!(
+            "{}?vm_id={}&auth_token={}",
+            self.config.ws_url,
+            percent_encode(&effective_vm),
+            percent_encode(&hatch_token)
+        );
+        let mut session: Option<WsStream> = None;
+        for attempt in 0..MAX_CONNECT_ATTEMPTS {
+            match self.open_websocket(&url).await {
+                Ok(ws) => {
+                    session = Some(ws);
+                    break;
+                }
+                Err(err) if err == "vm_asleep" && attempt < WAKE_DELAYS_S.len() => {
+                    if !self.auth.wake_vm(&vm_id, &cookies).await {
+                        return Err("vm_asleep".into());
+                    }
+                    tokio::time::sleep(Duration::from_secs_f64(WAKE_DELAYS_S[attempt])).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut ws = session.ok_or_else(|| "gateway status=-1".to_string())?;
+        self.report.lock().await.websocket_upgrade = true;
+        let mut peer = NoisePeer::initiator()?;
+        let msg1 = peer.write_handshake(&[])?;
+        tokio::time::timeout(IO_TIMEOUT, ws.send(WsMessage::Binary(msg1.into())))
+            .await
+            .map_err(|_| "noise_handshake".to_string())?
+            .map_err(|_| "noise_handshake".to_string())?;
+        let msg2 = loop {
+            let message = tokio::time::timeout(IO_TIMEOUT, ws.next())
+                .await
+                .map_err(|_| "noise_handshake".to_string())?
+                .ok_or_else(|| "noise_handshake".to_string())?
+                .map_err(|_| "noise_handshake".to_string())?;
+            match message {
+                WsMessage::Binary(data) => break data.to_vec(),
+                WsMessage::Ping(data) => {
+                    let _ = ws.send(WsMessage::Pong(data)).await;
+                }
+                _ => continue,
+            }
+        };
+        peer.read_handshake(&msg2)?;
+        let msg3 = peer.write_handshake(&[])?;
+        tokio::time::timeout(IO_TIMEOUT, ws.send(WsMessage::Binary(msg3.into())))
+            .await
+            .map_err(|_| "noise_handshake".to_string())?
+            .map_err(|_| "noise_handshake".to_string())?;
+        if !peer.is_finished() {
+            return Err("noise handshake did not finish".into());
+        }
+        let noise = peer.finish()?;
+        self.report.lock().await.noise_handshake = true;
+        remember_vm_id(&effective_vm);
+        *self.connection.lock().await = Some(GatewayConnection {
+            ws,
+            noise,
+            stream: 1,
+            chunks: HashMap::new(),
+        });
+        Ok(())
+    }
+    pub async fn close(&self) {
+        if let Some(mut conn) = self.connection.lock().await.take() {
+            let _ = conn.ws.close(None).await;
+        }
+    }
+}
+impl NoiseClient {
+    pub async fn request_raw(
+        &self,
+        method: &str,
+        body: Option<&Value>,
+        query: Option<&Value>,
+    ) -> Result<Vec<u8>, String> {
+        self.ensure_connected().await?;
+        let mut guard = self.connection.lock().await;
+        let Some(conn) = guard.as_mut() else {
+            return Err("gateway status=-1".into());
+        };
+        match conn.request(method, body, query).await {
+            Ok(raw) => Ok(raw),
+            Err(err) => {
+                // A failed exchange leaves a half-consumed stream and an
+                // out-of-sync cipher: drop so the next call reconnects.
+                *guard = None;
+                Err(err)
+            }
+        }
+    }
+    pub async fn send_payload(&self, payload: &Value) -> Result<Value, String> {
+        let route = payload
+            .get("route")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "unsupported gateway route".to_string())?;
+        if logical_route(route).is_none() {
+            return Err("unsupported gateway route".into());
+        }
+        if route == "chat.send" {
+            return self.chat_send(payload).await;
+        }
+        let raw = self
+            .request_raw(route, payload.get("body"), payload.get("query"))
+            .await?;
+        let parsed = json_body(&raw)?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(json!({"status": 200, "body": parsed}));
+        }
+        let body = parsed.get("result").cloned().unwrap_or(parsed);
+        Ok(json!({"status": 200, "body": body}))
+    }
+    pub async fn chat_send(&self, payload: &Value) -> Result<Value, String> {
+        let body = payload.get("body").cloned().unwrap_or(json!({}));
+        let scope = match body.get("session_id") {
+            Some(id) if !id.is_null() => json!({"session_id": id}),
+            _ => json!({}),
+        };
+        let mut history_body = json!({"limit": 1});
+        if let (Some(dst), Some(src)) = (history_body.as_object_mut(), scope.as_object()) {
+            dst.extend(src.clone());
+        }
+        let baseline_raw = self
+            .request_raw("chat.history", Some(&history_body), None)
+            .await?;
+        let baseline = history_events(&baseline_raw)
+            .iter()
+            .map(|e| safe_seq(e.get("seq")))
+            .max()
+            .unwrap_or(0);
+        let send_raw = self.request_raw("chat.send", Some(&body), None).await?;
+        if let Some((text, seq)) = reply_from_raw(&send_raw, baseline) {
+            self.report.lock().await.chat_reply_present = true;
+            return Ok(json!({"status": 200, "text": text, "seq": seq}));
+        }
+        let deadline = Instant::now() + CHAT_POLL_TIMEOUT;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut poll_body = json!({"limit": 15});
+            if let (Some(dst), Some(src)) = (poll_body.as_object_mut(), scope.as_object()) {
+                dst.extend(src.clone());
+            }
+            let raw = self
+                .request_raw("chat.history", Some(&poll_body), None)
+                .await?;
+            if let Some((text, seq)) = reply_from_raw(&raw, baseline) {
+                self.report.lock().await.chat_reply_present = true;
+                return Ok(json!({"status": 200, "text": text, "seq": seq}));
+            }
+        }
+        Ok(json!({"status": 200, "text": ""}))
+    }
+    pub async fn subscribe<F>(
+        &self,
+        method: &str,
+        body: &Value,
+        mut on_record: F,
+        stop: &AtomicBool,
+    ) -> Result<(), String>
+    where
+        F: FnMut(Value),
+    {
+        self.ensure_connected().await?;
+        let mut guard = self.connection.lock().await;
+        let Some(conn) = guard.as_mut() else {
+            return Err("gateway status=-1".into());
+        };
+        let sid = conn.open(method, Some(body), None).await?;
+        let mut buf: Vec<u8> = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            let frame = match conn
+                .read_service_frame(Instant::now() + Duration::from_secs(2))
+                .await
+            {
+                Ok(frame) => frame,
+                Err(err) if err.contains("timed out") => continue,
+                Err(_) => return Ok(()),
+            };
+            if frame.stream_id != sid {
+                continue;
+            }
+            match frame.kind {
+                Some(service_frame::Kind::Response(resp)) => {
+                    buf.extend_from_slice(&resp.body);
+                    if resp.end_body && buf.is_empty() {
+                        return Ok(());
+                    }
+                }
+                Some(service_frame::Kind::BodyChunk(chunk)) => {
+                    buf.extend_from_slice(&chunk.data);
+                }
+                Some(service_frame::Kind::Reset(_)) => return Ok(()),
+                _ => {}
+            }
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(record) = serde_json::from_str::<Value>(line.trim()) {
+                    if record.is_object() {
+                        on_record(record);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Live proof: auth + upgrade + handshake + one real read. Returns
+    /// status/count metadata only.
+    pub async fn live_probe(&self, read_method: &str) -> Result<LiveReport, String> {
+        self.ensure_connected().await?;
+        let body = if read_method == "chat.history" {
+            json!({"limit": 1})
+        } else {
+            json!({})
+        };
+        let raw = self.request_raw(read_method, Some(&body), None).await?;
+        let _ = json_body(&raw)?;
+        {
+            let mut report = self.report.lock().await;
+            report.read_method = Some(read_method.to_string());
+            report.read_status = Some(200);
+        }
+        Ok(self.report().await)
+    }
+}
+
+// --- engine ------------------------------------------------------------------------
 pub struct NoiseEngine {
     cookie_path: PathBuf,
+    client: Arc<NoiseClient>,
 }
 impl NoiseEngine {
     pub fn new() -> Self {
@@ -310,16 +1544,79 @@ impl NoiseEngine {
                     .unwrap_or_default()
                     .join(".config/muse-cli/cookies.txt")
             });
-        Self { cookie_path }
+        Self::with_config(NoiseClientConfig::new(cookie_path))
     }
-    pub async fn list(&self, _route: &str) -> Result<Vec<Value>, String> {
-        Err("noise_gateway_not_proven".into())
+    pub fn with_config(config: NoiseClientConfig) -> Self {
+        let cookie_path = config.cookie_path.clone();
+        Self {
+            cookie_path,
+            client: Arc::new(NoiseClient::new(config)),
+        }
     }
-    pub async fn raw(&self, method: &str, _body: Value) -> Result<Value, String> {
-        if route_for(method).is_none() {
+    pub fn client(&self) -> Arc<NoiseClient> {
+        self.client.clone()
+    }
+    async fn list_route(&self, route: &str, keys: &[&str]) -> Result<Vec<Value>, String> {
+        let result = self.client.send_payload(&json!({"route": route})).await?;
+        Ok(extract_list(&result, keys))
+    }
+    pub async fn list(&self, route: &str) -> Result<Vec<Value>, String> {
+        match route {
+            "goals.list" => self.list_route(route, &["goals", "items", "result"]).await,
+            "ideas.list" => {
+                self.list_route(route, &["idea_cards", "ideas", "items", "result"])
+                    .await
+            }
+            "feed.list" => {
+                self.list_route(route, &["units", "feed", "items", "result"])
+                    .await
+            }
+            "sessions.list" => {
+                self.list_route(route, &["sessions", "items", "result"])
+                    .await
+            }
+            _ => Err("unsupported gateway route".into()),
+        }
+    }
+    pub async fn goals(&self) -> Result<Vec<Value>, String> {
+        self.list("goals.list").await
+    }
+    pub async fn ideas(&self) -> Result<Vec<Value>, String> {
+        self.list("ideas.list").await
+    }
+    pub async fn feed(&self) -> Result<Vec<Value>, String> {
+        self.list("feed.list").await
+    }
+    pub async fn sessions(&self) -> Result<Vec<Value>, String> {
+        self.list("sessions.list").await
+    }
+    pub async fn raw(&self, method: &str, body: Value) -> Result<Value, String> {
+        if route_for(real_method(method)).is_none() {
             return Err("unknown_route".into());
         }
-        Err("noise_gateway_not_proven".into())
+        if method == "chat.send" {
+            return self
+                .client
+                .send_payload(&json!({"route": "chat.send", "body": body}))
+                .await;
+        }
+        let raw = self.client.request_raw(method, Some(&body), None).await?;
+        let parsed = json_body(&raw)?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(parsed);
+        }
+        Ok(parsed.get("result").cloned().unwrap_or(parsed))
+    }
+    pub async fn send_text(&self, text: &str, session_id: Option<&str>) -> Result<String, String> {
+        let mut body = json!({"items": [{"type": "text", "text": text}]});
+        if let Some(id) = session_id {
+            body["session_id"] = json!(id);
+        }
+        let result = self
+            .client
+            .send_payload(&json!({"route": "chat.send", "body": body}))
+            .await?;
+        Ok(reply_text(&result))
     }
 }
 impl Default for NoiseEngine {
@@ -327,7 +1624,6 @@ impl Default for NoiseEngine {
         Self::new()
     }
 }
-
 #[async_trait]
 impl Engine for NoiseEngine {
     fn name(&self) -> &str {
@@ -343,30 +1639,391 @@ impl Engine for NoiseEngine {
         if !self.cookie_path.exists() {
             return Health::with_detail(
                 HealthStatus::MissingAuth,
-                "export muse.ai cookies to ~/.config/muse-cli/cookies.txt (0600)",
+                "no cookie file at the configured path; run: muse-cli auth export",
             );
         }
-        let mode_ok = discover_credentials()
-            .into_iter()
-            .find(|c| c.name() == "noise")
-            .map(|c| c.mode_ok)
-            .unwrap_or(false);
-        if !mode_ok {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&self.cookie_path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        if mode != 0o600 {
+            return Health::with_detail(HealthStatus::Degraded, "cookie file must be mode 0600");
+        }
+        if !cookie_keys(&self.cookie_path).contains("hatch_sess") {
             return Health::with_detail(
-                HealthStatus::Degraded,
-                "cookies.txt has loose permissions; chmod 0600 and retry",
+                HealthStatus::MissingAuth,
+                "cookie jar has no hatch_sess cookie",
             );
         }
-        // Credential present; gateway exchange not yet live-proven in Rust.
-        Health::with_detail(
-            HealthStatus::Degraded,
-            "rust noise gateway pending live proof (TLS fingerprint)",
+        Health::ok()
+    }
+    fn chat(&self, req: ChatRequest) -> ChunkStream {
+        let client = self.client.clone();
+        Box::pin(
+            futures::stream::once(async move { chat_collect(client, req).await })
+                .flat_map(|chunks| futures::stream::iter(chunks.into_iter().map(Ok))),
         )
     }
-    fn chat(&self, _req: ChatRequest) -> ChunkStream {
-        Box::pin(futures::stream::once(async {
-            Ok(Chunk::new(ChunkKind::Error).with_data(json!({"status": 503,
-                "code": "noise_gateway_not_proven"})))
-        }))
+    async fn close(&self) {
+        self.client.close().await;
+    }
+}
+async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> {
+    let mut body = json!({"items": [{"type": "text", "text": prompt_from(&req)}]});
+    let scope = match &req.session_id {
+        Some(id) => {
+            body["session_id"] = json!(id);
+            json!({"session_id": id})
+        }
+        None => json!({}),
+    };
+    let scoped = |mut value: Value| {
+        if let (Some(dst), Some(src)) = (value.as_object_mut(), scope.as_object()) {
+            dst.extend(src.clone());
+        }
+        value
+    };
+    let baseline_raw = match client
+        .request_raw("chat.history", Some(&scoped(json!({"limit": 1}))), None)
+        .await
+    {
+        Ok(raw) => raw,
+        Err(err) => return vec![Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))],
+    };
+    let baseline = history_events(&baseline_raw)
+        .iter()
+        .map(|e| safe_seq(e.get("seq")))
+        .max()
+        .unwrap_or(0);
+    let send_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let send_raw = match client.request_raw("chat.send", Some(&body), None).await {
+        Ok(raw) => raw,
+        Err(err) => return vec![Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))],
+    };
+    let mut out: Vec<Chunk> = Vec::new();
+    let mut seen: HashMap<i64, String> = HashMap::new();
+    let mut finished: HashSet<i64> = HashSet::new();
+    let mut activities: HashSet<(String, String)> = HashSet::new();
+    let deadline = Instant::now() + CHAT_POLL_TIMEOUT;
+    let mut last_change = Instant::now();
+    let mut sent_final = 0usize;
+    while Instant::now() < deadline {
+        tokio::time::sleep(CHAT_STREAM_INTERVAL).await;
+        let mut changed = false;
+        if let Ok(raw) = client
+            .request_raw("chat.history", Some(&scoped(json!({"limit": 12}))), None)
+            .await
+        {
+            let mut events = history_events(&raw);
+            events.sort_by_key(|e| safe_seq(e.get("seq")));
+            for event in &events {
+                let Some((text, completed, seq)) = assistant_event_view(event, baseline) else {
+                    continue;
+                };
+                if completed {
+                    if finished.insert(seq) {
+                        sent_final += 1;
+                        changed = true;
+                        out.push(Chunk::final_text(text).with_data(json!({"seq": seq})));
+                    }
+                } else {
+                    let previous = seen.get(&seq).cloned().unwrap_or_default();
+                    if text != previous {
+                        seen.insert(seq, text.clone());
+                        changed = true;
+                        let delta = text.strip_prefix(&previous).unwrap_or(&text);
+                        if !delta.is_empty() {
+                            out.push(
+                                Chunk::text_delta(delta.to_string()).with_data(json!({"seq": seq})),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(raw) = client
+            .request_raw("activity.list", None, Some(&json!({"limit": 6})))
+            .await
+        {
+            for row in activity_rows(&raw, send_ms) {
+                let key = (
+                    row.get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    row.get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                if activities.insert(key) {
+                    changed = true;
+                    out.push(Chunk::new(ChunkKind::Activity).with_data(row));
+                }
+            }
+        }
+        if changed {
+            last_change = Instant::now();
+        }
+        if sent_final > 0 {
+            break;
+        }
+        if !seen.is_empty() && last_change.elapsed() >= CHAT_STREAM_IDLE {
+            break;
+        }
+    }
+    if sent_final == 0 {
+        match reply_from_raw(&send_raw, baseline) {
+            Some((text, seq)) => {
+                let data = if seq > 0 {
+                    json!({"seq": seq})
+                } else {
+                    json!({})
+                };
+                out.push(Chunk::final_text(text).with_data(data));
+            }
+            None => out.push(
+                Chunk::new(ChunkKind::Error).with_data(json!({"error": "empty gateway reply"})),
+            ),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_cookie(content: &str) -> (tempfile_dir::Dir, PathBuf) {
+        let dir = tempfile_dir::Dir::new();
+        let path = dir.path().join("cookies.txt");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        (dir, path)
+    }
+    mod tempfile_dir {
+        use std::path::{Path, PathBuf};
+        pub struct Dir(PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                let path =
+                    std::env::temp_dir().join(format!("noise-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+            pub fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cookies_json_jar_and_kv_formats() {
+        let (_d, p) = temp_cookie(r#"{"cookies":{"hatch_sess":"a","other":"b"}}"#);
+        let loaded = load_cookies(&p).unwrap();
+        assert!(loaded.contains("hatch_sess=a"));
+        assert!(cookie_keys(&p).contains("hatch_sess"));
+        let jar = "# Netscape HTTP Cookie File\n#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t0\thatch_sess\tsecret\nother.com\tTRUE\t/\tTRUE\t0\thatch_sess\twrong\n";
+        let (_d, p) = temp_cookie(jar);
+        assert_eq!(load_cookies(&p).unwrap(), "hatch_sess=secret");
+        let (_d, p) = temp_cookie("hatch_sess=abc; other=def\n");
+        assert!(load_cookies(&p).unwrap().contains("hatch_sess=abc"));
+        let (_d, p) = temp_cookie("other=def\n");
+        let err = load_cookies(&p).unwrap_err();
+        assert!(!err.contains("def"));
+    }
+
+    #[test]
+    fn golden_transport_frame_and_envelope() {
+        // NoiseTransportFrame{chunk_id:1, chunk_index:0, total_chunks:1,
+        // payload:"hi"} — proto3 omits zero chunk_index.
+        let frame = frame_payload(1, 0, 1, b"hi");
+        assert_eq!(frame, vec![0x08, 0x01, 0x18, 0x01, 0x22, 0x02, b'h', b'i']);
+        let decoded = NoiseTransportFrame::decode(frame.as_slice()).unwrap();
+        assert_eq!(decoded.chunk_id, 1);
+        assert_eq!(decoded.payload, b"hi");
+        let outer = ServiceRequest {
+            service: 0,
+            payload: vec![1, 2, 3],
+        };
+        let bytes = outer.encode_to_vec();
+        assert_eq!(bytes, vec![0x12, 0x03, 1, 2, 3]);
+        let frame = ServiceFrame {
+            stream_id: 7,
+            kind: Some(service_frame::Kind::Request(ApplicationRequest {
+                verb: "GET".into(),
+                path: "/goals".into(),
+                headers: vec![],
+                body: vec![],
+                end_body: true,
+            })),
+        };
+        let decoded = ServiceFrame::decode(frame.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn chunk_reassembly_out_of_order() {
+        let mut chunks = HashMap::new();
+        assert!(reassemble_chunk(&mut chunks, 9, 1, 2, b"world".to_vec()).is_none());
+        let joined = reassemble_chunk(&mut chunks, 9, 0, 2, b"hello ".to_vec()).unwrap();
+        assert_eq!(joined, b"hello world");
+        assert_eq!(
+            reassemble_chunk(&mut chunks, 10, 0, 1, b"one".to_vec()).unwrap(),
+            b"one"
+        );
+    }
+
+    #[test]
+    fn reply_parsing_baseline_and_fallback() {
+        let raw = serde_json::to_vec(&json!({"ok": true, "result": {"chat_events": [
+            {"seq": 1, "role": "assistant", "text": "old", "status": "completed"},
+            {"seq": 2, "role": "assistant", "text": "new", "status": "completed"}
+        ]}}))
+        .unwrap();
+        assert_eq!(reply_from_raw(&raw, 1), Some(("new".into(), 2)));
+        assert_eq!(reply_from_raw(&raw, 2), None);
+        let inline = serde_json::to_vec(&json!({"result": {"text": "direct"}})).unwrap();
+        assert_eq!(reply_from_raw(&inline, 0), Some(("direct".into(), 0)));
+        let followup = serde_json::to_vec(&json!({"chat_events": [
+            {"seq": 3, "role": "assistant", "text": "fu", "status": "completed", "reply_to_message_id": "x"}
+        ]}))
+        .unwrap();
+        assert_eq!(reply_from_raw(&followup, 0), None);
+    }
+
+    #[test]
+    fn routes_carry_request_body_and_stream_mode() {
+        assert_eq!(routes().len(), 402);
+        let chat = route_for("chat.stream").unwrap();
+        assert_eq!(chat.http.as_deref(), Some("POST"));
+        assert_eq!(chat.stream_mode.as_deref(), Some("subscription"));
+        assert_eq!(logical_route("chat.send"), Some("chat.stream"));
+        assert_eq!(service_id("daemon"), Some(0));
+        assert_eq!(service_id("yolk"), Some(5));
+    }
+
+    #[tokio::test]
+    async fn local_auth_websocket_handshake_and_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // HTTP auth mock: session/auth-check/hatch-token by path.
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = http.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if request.contains("/api/session") {
+                        r#"{"vm_id":"vm-test"}"#
+                    } else if request.contains("/api/auth/check") {
+                        r#"{"access_token":"access-test"}"#
+                    } else {
+                        r#"{"token":"hatch-test"}"#
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        // Websocket Noise responder answering one goals.list read.
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut peer = NoisePeer::responder().unwrap();
+            let msg1 = match ws.next().await.unwrap().unwrap() {
+                WsMessage::Binary(d) => d.to_vec(),
+                _ => panic!("binary handshake"),
+            };
+            peer.read_handshake(&msg1).unwrap();
+            let msg2 = peer.write_handshake(&[]).unwrap();
+            ws.send(WsMessage::Binary(msg2.into())).await.unwrap();
+            let msg3 = match ws.next().await.unwrap().unwrap() {
+                WsMessage::Binary(d) => d.to_vec(),
+                _ => panic!("binary handshake"),
+            };
+            peer.read_handshake(&msg3).unwrap();
+            assert!(peer.is_finished());
+            let mut transport = peer.finish().unwrap();
+            let ciphertext = match ws.next().await.unwrap().unwrap() {
+                WsMessage::Binary(d) => d.to_vec(),
+                _ => panic!("binary envelope"),
+            };
+            let plaintext = transport.decrypt(&ciphertext).unwrap();
+            let frame = NoiseTransportFrame::decode(plaintext.as_slice()).unwrap();
+            let outer = ServiceRequest::decode(frame.payload.as_slice()).unwrap();
+            let request = ServiceFrame::decode(outer.payload.as_slice()).unwrap();
+            match request.kind {
+                Some(service_frame::Kind::Request(app)) => {
+                    assert_eq!(app.verb, "GET");
+                    assert_eq!(app.path, "/goals");
+                }
+                _ => panic!("application request"),
+            }
+            let body = serde_json::to_vec(&json!({
+                "ok": true,
+                "result": {"goals": [{"id": "g1", "title": "Goal"}]}
+            }))
+            .unwrap();
+            let response = ServiceFrame {
+                stream_id: request.stream_id,
+                kind: Some(service_frame::Kind::Response(ApplicationResponse {
+                    status: 200,
+                    headers: vec![],
+                    body,
+                    end_body: true,
+                })),
+            };
+            let outer = ServiceResponse {
+                payload: response.encode_to_vec(),
+            };
+            let frame = frame_payload(42, 0, 1, &outer.encode_to_vec());
+            let ciphertext = transport.encrypt(&frame).unwrap();
+            ws.send(WsMessage::Binary(ciphertext.into())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let (_dir, cookie_path) = temp_cookie("hatch_sess=test-cookie\n");
+        let base = format!("http://{http_addr}");
+        let config = NoiseClientConfig {
+            cookie_path,
+            ws_url: format!("ws://{ws_addr}/v1/noise"),
+            endpoints: AuthEndpoints {
+                session: format!("{base}/api/session"),
+                auth_check: format!("{base}/api/auth/check"),
+                hatch_token: format!("{base}/api/hatch/token"),
+                wake: format!("{base}/api/hatch/vm/wake"),
+            },
+            vm_id: None,
+        };
+        let engine = NoiseEngine::with_config(config);
+        let goals = engine.goals().await.unwrap();
+        assert_eq!(goals.len(), 1);
+        assert_eq!(goals[0]["id"], "g1");
+        let report = engine.client().report().await;
+        assert_eq!(report.auth.session_status, Some(200));
+        assert_eq!(report.auth.auth_check_status, Some(200));
+        assert_eq!(report.auth.hatch_token_status, Some(200));
+        assert!(report.websocket_upgrade);
+        assert!(report.noise_handshake);
+        engine.close().await;
     }
 }
