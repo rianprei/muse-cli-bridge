@@ -1,4 +1,4 @@
-//! Spawn the bridge binary as a child process (`spawnPythonBridge`).
+//! Spawn the Rust bridge binary as a child process.
 
 use crate::protocol::BridgeError;
 use crate::transport::{redact_stderr, Transport, TransportEvent, MAX_LINE_BYTES};
@@ -9,9 +9,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-/// How to launch the bridge child. Program + args are fully configurable
-/// so the TUI can point at the Rust binary, the legacy Python module, or
-/// a test harness without code changes.
+/// How to launch the Rust bridge child. Program + args are configurable
+/// so the TUI can point at a test harness without code changes.
 #[derive(Debug, Clone)]
 pub struct BridgeSpawnConfig {
     pub program: String,
@@ -31,27 +30,6 @@ impl Default for BridgeSpawnConfig {
             // (`muse-cli-bridge bridge`, 53 methods over stdio).
             args: vec!["bridge".to_string()],
             env: Vec::new(),
-            cwd: None,
-            stderr_log: Some(default_log_path()),
-        }
-    }
-}
-
-impl BridgeSpawnConfig {
-    /// Legacy parity: `python3 -m muse_cli_bridge [--demo]`.
-    /// `MUSE_CLI_PYTHON` wins over plain `python3`.
-    pub fn python_bridge(demo: bool) -> Self {
-        let mut args = vec!["-m".to_string(), "muse_cli_bridge".to_string()];
-        if demo {
-            args.push("--demo".to_string());
-        }
-        BridgeSpawnConfig {
-            program: std::env::var("MUSE_CLI_PYTHON").unwrap_or_else(|_| "python3".to_string()),
-            args,
-            env: vec![
-                ("PYTHONUNBUFFERED".to_string(), "1".to_string()),
-                ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
-            ],
             cwd: None,
             stderr_log: Some(default_log_path()),
         }

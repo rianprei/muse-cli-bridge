@@ -470,17 +470,6 @@ impl Default for TuiConfig {
     }
 }
 
-impl TuiConfig {
-    /// Legacy Python bridge child (`python3 -m muse_cli_bridge [--demo]`).
-    pub fn python_bridge(demo: bool) -> Self {
-        TuiConfig {
-            bridge: BridgeSpawnConfig::python_bridge(demo),
-            theme: ThemeName::Dark,
-            demo,
-        }
-    }
-}
-
 /// Spawn the bridge child and run the TUI until quit.
 ///
 /// `MUSE_CLI_TUI_FAKE=1` / `MUSE_CLI_DEMO=1` select the seeded offline

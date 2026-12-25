@@ -4,11 +4,8 @@
 //! send/new_chat via the router, workflow/agent methods via bridge-core,
 //! raw route lookup, event_log/replay via the core event log.
 //! Read/write surfaces that need the live gateway run natively over
-//! the Noise client (see noise.rs) with a route mapping; methods with
-//! no native route yet (connect/login/files/download/watch/seen/wake/
-//! export) delegate to the installed `muse-cli` subprocess with an
-//! allowlisted argv mapping, and a native failure falls back to that
-//! delegation before returning a fixed error.
+//! the Noise client (see noise.rs) with a route mapping. There is no
+//! external muse-cli/Python/Bun subprocess anywhere in this bridge.
 
 use std::sync::Arc;
 
@@ -64,7 +61,6 @@ pub struct TuiBridge<E: Engine + 'static> {
     router: Arc<Router>,
     workflow: Workflow<E>,
     noise: NoiseEngine,
-    muse_cli_bin: String,
     pub should_shutdown: bool,
 }
 
@@ -74,80 +70,7 @@ impl<E: Engine + 'static> TuiBridge<E> {
             router,
             workflow,
             noise: NoiseEngine::new(),
-            muse_cli_bin: std::env::var("MUSE_CLI_BIN").unwrap_or_else(|_| "muse-cli".into()),
             should_shutdown: false,
-        }
-    }
-
-    fn delegate_argv(method: &str, params: &Value) -> Option<Vec<String>> {
-        let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let sid = params
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let argv: Vec<&str> = match method {
-            "connect" => vec!["status", "--json"],
-            "login" => vec!["login", "--json"],
-            "sessions" => vec!["sessions", "--json"],
-            "open" => vec!["open", sid, "--json"],
-            "history" => vec!["history", sid, "--json"],
-            "session_op" => vec![
-                "session",
-                params.get("op").and_then(|v| v.as_str()).unwrap_or(""),
-                sid,
-                "--json",
-            ],
-            "feed" => vec!["feed", "--json"],
-            "feed_react" => vec!["feed", "react", "--json"],
-            "goals" => vec!["goals", "--json"],
-            "goal" => vec!["goal", id, "--json"],
-            "ideas" => vec!["ideas", "--json"],
-            "idea" => vec!["idea", id, "--json"],
-            "idea_exec" => vec!["idea", "exec", id, "--json"],
-            "tasks" => vec!["tasks", "--json"],
-            "task_runs" => vec!["task", "runs", "--json"],
-            "task_run" => vec!["task", "run", id, "--json"],
-            "email" => vec!["email", "--json"],
-            "email_thread" => vec!["email", "thread", id, "--json"],
-            "files" => vec!["files", "--json"],
-            "download" => vec![
-                "download",
-                params.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-                "--json",
-            ],
-            "voices" => vec!["voices", "--json"],
-            "voice" => vec!["voice", "--json"],
-            "peers" => vec!["peers", "--json"],
-            "unread" => vec!["unread", "--json"],
-            "seen" => vec!["seen", "--json"],
-            "wake" => vec!["wake", "--json"],
-            "export_data" => vec!["export", "--json"],
-            "feed_prompt" => vec!["feed", "prompt", "--json"],
-            "session_start" => vec!["session", "start", "--json"],
-            "session_rename" => vec!["session", "rename", sid, "--json"],
-            "session_pin" => vec!["session", "pin", sid, "--json"],
-            "session_unpin" => vec!["session", "unpin", sid, "--json"],
-            "session_archive" => vec!["session", "archive", sid, "--json"],
-            "session_unarchive" => vec!["session", "unarchive", sid, "--json"],
-            "session_delete" => vec!["session", "delete", sid, "--json"],
-            "watch" => vec!["watch", "--json"],
-            _ => return None,
-        };
-        Some(argv.into_iter().map(|s| s.to_string()).collect())
-    }
-
-    async fn delegate(&self, method: &str, params: &Value) -> Value {
-        let Some(argv) = Self::delegate_argv(method, params) else {
-            return json!({"error": "unavailable"});
-        };
-        match tokio::process::Command::new(&self.muse_cli_bin)
-            .args(&argv)
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => serde_json::from_slice(&out.stdout)
-                .unwrap_or_else(|_| json!({"error": "invalid_upstream_json"})),
-            _ => json!({"error": "upstream_unavailable"}),
         }
     }
 
@@ -187,25 +110,47 @@ impl<E: Engine + 'static> TuiBridge<E> {
             "session_archive" => ("session.archive", json!({"session_id": sid})),
             "session_unarchive" => ("session.unarchive", json!({"session_id": sid})),
             "session_delete" => ("session.delete", json!({"session_id": sid})),
+            "feed_react" => (
+                "feed.unit.reaction",
+                json!({"unit_id": params.get("unit").cloned().unwrap_or(Value::Null), "reaction": params.get("reaction").cloned().unwrap_or(Value::Null)}),
+            ),
+            "seen" => ("chat.mark_seen", json!({"thread_id": sid})),
+            "export_data" => ("dyi.export", json!({})),
+            "files" => (
+                "fs.list",
+                json!({"path": params.get("path").cloned().unwrap_or(json!("/"))}),
+            ),
+            "download" => (
+                "fs.read",
+                json!({"path": params.get("path").cloned().unwrap_or(Value::Null)}),
+            ),
+            "watch" => ("fs.subscribe", json!({})),
+            "wake" => ("chat.poke", json!({})),
+            "session_op" => match params.get("op").and_then(|v| v.as_str()).unwrap_or("") {
+                "rename" => (
+                    "session.rename",
+                    json!({"session_id": sid, "name": params.get("name").cloned().unwrap_or(Value::Null)}),
+                ),
+                "pin" => ("session.pin", json!({"session_id": sid})),
+                "unpin" => ("session.unpin", json!({"session_id": sid})),
+                "archive" => ("session.archive", json!({"session_id": sid})),
+                "unarchive" => ("session.unarchive", json!({"session_id": sid})),
+                "delete" => ("session.delete", json!({"session_id": sid})),
+                _ => return None,
+            },
             _ => return None,
         };
         Some(route)
     }
 
-    async fn native_or_delegate(&self, method: &str, params: &Value) -> Value {
-        if let Some((route, body)) = Self::native_route(method, params) {
-            match self.noise.raw(route, body).await {
-                Ok(value) => return value,
-                Err(native_error) => {
-                    let delegated = self.delegate(method, params).await;
-                    if delegated.get("error").is_none() {
-                        return delegated;
-                    }
-                    return json!({"error": native_error});
-                }
-            }
+    async fn native_dispatch(&self, method: &str, params: &Value) -> Value {
+        match Self::native_route(method, params) {
+            Some((route, body)) => match self.noise.raw(route, body).await {
+                Ok(value) => value,
+                Err(e) => json!({"error": e}),
+            },
+            None => json!({"error": "unavailable"}),
         }
-        self.delegate(method, params).await
     }
 
     /// Hidden local device methods the TUI calls beside the 53 palette
@@ -474,7 +419,7 @@ impl<E: Engine + 'static> TuiBridge<E> {
                     "messages": messages,
                 })
             }
-            _ => self.native_or_delegate(method, params).await,
+            _ => self.native_dispatch(method, params).await,
         }
     }
 

@@ -129,7 +129,7 @@ async fn output_cap_spills() {
     let r = t
         .dispatch(
             "system.run",
-            json!({"command": "python3 -c \"print('y'*400000)\""}),
+            json!({"command": "head -c 400000 /dev/zero | tr '\0' 'y'"}),
         )
         .await;
     assert_eq!(r["payload"]["truncated"], true);

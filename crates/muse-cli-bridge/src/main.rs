@@ -48,9 +48,9 @@ enum Command {
     Route(RouteArgs),
     /// Run an HTTP, MCP stdio or ACP server
     Serve(ServeArgs),
-    /// Interactive muse.ai TUI (muse-cli by default)
+    /// Interactive muse.ai TUI (Rust)
     Chat(ChatArgs),
-    /// Interactive muse.ai TUI (muse-cli by default)
+    /// Interactive muse.ai TUI (Rust)
     Tui(ChatArgs),
     /// Show or set live model-activity tracing (on|off|status)
     Trace(TraceArgs),
@@ -555,10 +555,8 @@ fn cmd_chat(args: ChatArgs) -> i32 {
         // Muse Code uses a Meta account — explicit opt-in only.
         return exec_program("muse", &args.passthrough);
     }
-    if (name == "noise" || name == "muse") && which("muse-cli").is_some() {
-        let mut argv = vec!["tui".to_string()];
-        argv.extend(args.passthrough);
-        return exec_program("muse-cli", &argv);
+    if name == "noise" || name == "muse" {
+        return wiring::run_pro_tui();
     }
     if EngineKind::parse(name).is_none() && name != "muse" {
         eprintln!("error: engine unavailable");
