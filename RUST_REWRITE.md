@@ -55,3 +55,16 @@ Bun/TUI 208 passed.
 - Device command parity tests for all 39 commands, including refusals.
 - Live proof on the operator PC with a separate node id before any daemon swap.
 - Python/Bun code is removed only in the final parity commit.
+
+
+## Status 2026-12-25
+
+Live Noise gateway proven (auth 200s, websocket upgrade, Noise XX
+handshake, sessions.list 200, real chat reply in 3s) after fixing
+the empty-string reply_to_message_id filter bug; TUI bridge
+bootstrap (connect/sessions/open/history/login) is native over
+Noise and the TUI reached Ready in a real PTY against the live
+gateway. Remaining blockers: device enroll/refresh live proof
+(operator OTP / maintenance window for the single-use token) and
+the per-row parity matrix in docs/rust-parity.md. Python/Bun stay
+until those close; no merge to main, no daemon swap without order.

@@ -19,8 +19,46 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 use crate::methods::{required_params, METHODS};
-use crate::noise::NoiseEngine;
+use crate::noise::{known_vm_id, NoiseEngine};
 use crate::router::Router;
+
+/// Map one live gateway chat_event to the TUI Message wire shape.
+/// Live fields (proven 2026-12-25): seq, message_id, role, event_name,
+/// display_text, occurred_at_ms, payload.status, reply_to_message_id
+/// ("" for top-level, a real id for follow-ups).
+fn history_message(event: &Value) -> Option<Value> {
+    let role = match event.get("role").and_then(|v| v.as_str()) {
+        Some("user") => "user",
+        Some("assistant") => "assistant",
+        _ => return None,
+    };
+    let payload = event.get("payload").cloned().unwrap_or(json!({}));
+    let text = ["display_text", "text"]
+        .iter()
+        .filter_map(|k| {
+            event
+                .get(k)
+                .and_then(|v| v.as_str())
+                .or_else(|| payload.get(k).and_then(|v| v.as_str()))
+        })
+        .find(|t| !t.is_empty())
+        .unwrap_or("");
+    if text.is_empty() {
+        return None;
+    }
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .or_else(|| event.get("status").and_then(|v| v.as_str()));
+    Some(json!({
+        "seq": event.get("seq").cloned().unwrap_or(json!(0)),
+        "id": event.get("message_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "role": role,
+        "text": text,
+        "at_ms": event.get("occurred_at_ms").cloned().unwrap_or(json!(0)),
+        "final": role == "user" || status == Some("completed"),
+    }))
+}
 
 pub struct TuiBridge<E: Engine + 'static> {
     router: Arc<Router>,
@@ -373,6 +411,69 @@ impl<E: Engine + 'static> TuiBridge<E> {
                 Ok(path) => json!({"path": path.to_string_lossy()}),
                 Err(e) => json!({"error": e.to_string()}),
             },
+            // Bootstrap-local methods (Python BOOTSTRAP_LOCAL parity):
+            // answered natively over the Noise gateway, never by spawning
+            // an external muse-cli (absent from PATH on the operator PC,
+            // which left the TUI on its Fatal screen despite a valid
+            // cookie). Shapes match Controller.boot()/open_chat().
+            "connect" => match self.noise.client().live_probe("sessions.list").await {
+                Ok(_) => json!({
+                    "vm_id": known_vm_id(None),
+                    "chat": {"session_id": Value::Null, "title": "main chat"},
+                    "identity": {"name": "noise"},
+                }),
+                Err(e) => json!({"error": e}),
+            },
+            "login" => {
+                let health = self.noise.health().await;
+                let ok = health.status.as_str() == "ok";
+                json!({"ok": ok, "authenticated": ok})
+            }
+            "sessions" => match self.noise.sessions().await {
+                Ok(rows) => {
+                    let sessions: Vec<Value> = rows
+                        .iter()
+                        .map(|row| {
+                            json!({
+                                "session_id": row.get("session_id").or_else(|| row.get("id")).cloned().unwrap_or(Value::Null),
+                                "title": row.get("title").or_else(|| row.get("name")).and_then(|v| v.as_str()).unwrap_or(""),
+                                "is_thread": row.get("is_thread").and_then(|v| v.as_bool()).unwrap_or(false),
+                                "pinned": row.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
+                                "archived": row.get("archived").and_then(|v| v.as_bool()).unwrap_or(false),
+                                "updated_at_ms": row.get("updated_at_ms").cloned().unwrap_or(json!(0)),
+                                "unread": row.get("unread").cloned().unwrap_or(json!(0)),
+                            })
+                        })
+                        .collect();
+                    json!({"sessions": sessions})
+                }
+                Err(_) => json!({"sessions": []}),
+            },
+            "open" | "history" => {
+                let sid = params.get("session_id").cloned().unwrap_or(Value::Null);
+                let title = params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("main chat")
+                    .to_string();
+                let mut body = json!({"limit": params.get("limit").cloned().unwrap_or(json!(50))});
+                if !sid.is_null() {
+                    body["session_id"] = sid.clone();
+                }
+                let messages: Vec<Value> = match self.noise.raw("chat.history", body).await {
+                    Ok(result) => result
+                        .get("chat_events")
+                        .and_then(|v| v.as_array())
+                        .map(|events| events.iter().filter_map(history_message).collect())
+                        .unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                json!({
+                    "chat": {"session_id": sid, "title": title},
+                    "messages": messages,
+                })
+            }
             _ => self.native_or_delegate(method, params).await,
         }
     }

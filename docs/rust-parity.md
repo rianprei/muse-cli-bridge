@@ -377,25 +377,38 @@ Done and proven:
   manual proof (palette 53, composer send, mouse, approvals, clean
   exit). Bridge stdio ping/status/shutdown proven.
 
+Live proof 2026-12-25 (cookie renewed locally via Brave CDP to
+~/.config/muse-cli/cookies.txt mode 600, values never printed):
+- Noise gateway LIVE: api/session 200, auth/check 200,
+  hatch/token 200, websocket upgrade, Noise XX handshake,
+  sessions.list read 200. Chat reply proven real (2 chars) in 3s
+  after fixing the root cause of the earlier 100s timeout: live
+  top-level events carry reply_to_message_id="" (empty string);
+  the Rust filter treated "" as a follow-up marker and discarded
+  every reply, polling history until timeout while the answer had
+  already landed. The filter now mirrors Python truthiness (only a
+  non-empty marker rejects), with a regression test.
+- TUI bridge bootstrap is native over Noise (connect/sessions/
+  open/history/login), no external muse-cli spawn: connect ok
+  (vm_id present), 25 sessions, open returned 50 messages.
+  Previously connect delegated to `muse-cli status --json`, absent
+  from PATH on the operator PC, leaving the TUI on its Fatal screen
+  despite a valid cookie.
+- TUI Ready in a real PTY (tmux 160x45) against the live gateway:
+  boot to Ready, main chat rendered, no fatal/error markers,
+  Ctrl+K palette opens, clean exit.
+
 NOT done (explicit, never fake success):
-- Noise gateway LIVE exchange: blocked on expired credentials.
-  Evidence 2026-12-25: Rust probe `api/session status=401`; the
-  Python curl_cffi Chrome-impersonation path and `muse-cli status`
-  return the same 401 (cookie file dated 2026-12-07). It is not a
-  rustls fingerprint refusal. Next step: operator re-exports the
-  muse.ai login (`muse-cli auth export` needs agent-browser, or
-  the manual hatch_sess line), then run
-  `cargo run -p bridge-protocol --example noise_live -- sessions.list --chat`.
 - Device enroll/refresh LIVE: implemented + offline-proven; enroll
   needs the operator OTP, refresh would rotate the running daemon's
   single-use token. Next step: enroll on an isolated config dir, or
   authorize refresh in a maintenance window.
-- TUI Ready path against the live gateway (depends on the Noise
-  credential above); failure path proven.
+- Matrix rows above remain TODO until each flips with its own
+  golden/live proof; the status block is not a blanket flip.
 
 Python/Bun are NOT removed and the running daemon is NOT swapped:
-removal/swap only after the live Noise exchange and enroll/refresh
-proofs above. The swap step is: build release, stop Python daemon,
+removal/swap only after the enroll/refresh live proofs above and
+the remaining matrix rows. The swap step is: build release, stop Python daemon,
 start `muse-cli-bridge device daemon` with the same config dir,
 verify node online + invoke, then remove Python/Bun in the final
 parity commit. No merge to main without a new order.

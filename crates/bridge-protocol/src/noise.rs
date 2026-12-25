@@ -1037,17 +1037,21 @@ pub fn reply_text(result: &Value) -> String {
         .to_string()
 }
 fn assistant_event_view(event: &Value, baseline: i64) -> Option<(String, bool, i64)> {
-    if event
-        .get("reply_to_message_id")
-        .is_some_and(|v| !v.is_null())
-    {
+    // Live gateway shape: top-level replies carry reply_to_message_id=""
+    // (empty string), follow-ups carry a real id. Mirror the Python
+    // truthiness check: only a non-empty marker rejects the event.
+    // Treating "" as a marker made chat poll until timeout even though
+    // the reply had already landed in history (proven live 2026-12-25).
+    let followup = |value: Option<&Value>| match value {
+        Some(Value::String(id)) => !id.is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    };
+    if followup(event.get("reply_to_message_id")) {
         return None;
     }
     let payload = event.get("payload").cloned().unwrap_or(json!({}));
-    if payload
-        .get("reply_to_message_id")
-        .is_some_and(|v| !v.is_null())
-    {
+    if followup(payload.get("reply_to_message_id")) {
         return None;
     }
     let seq = safe_seq(event.get("seq"));
@@ -1899,6 +1903,14 @@ mod tests {
         ]}))
         .unwrap();
         assert_eq!(reply_from_raw(&followup, 0), None);
+        // Live shape: top-level reply carries an empty reply_to marker.
+        let live = serde_json::to_vec(&json!({"chat_events": [
+            {"seq": 4, "role": "assistant", "event_name": "message.assistant",
+             "text": "ok", "payload": {"status": "completed"},
+             "reply_to_message_id": ""}
+        ]}))
+        .unwrap();
+        assert_eq!(reply_from_raw(&live, 0), Some(("ok".into(), 4)));
     }
 
     #[test]
