@@ -737,7 +737,7 @@ fn read_otp_no_echo() -> Option<String> {
                 c_ospeed: 0,
             };
             if tcgetattr(0, &mut original) == 0 {
-                let mut quiet = Termios {
+                let quiet = Termios {
                     c_iflag: original.c_iflag,
                     c_oflag: original.c_oflag,
                     c_cflag: original.c_cflag,
@@ -747,7 +747,7 @@ fn read_otp_no_echo() -> Option<String> {
                     c_ispeed: original.c_ispeed,
                     c_ospeed: original.c_ospeed,
                 };
-                tcsetattr(0, 0, &mut quiet);
+                tcsetattr(0, 0, &quiet);
                 let mut line = String::new();
                 let read = stdin.lock().read_line(&mut line);
                 tcsetattr(0, 0, &original);

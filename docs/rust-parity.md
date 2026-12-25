@@ -343,41 +343,59 @@ CI: `.github/workflows/rust.yml` — fmt/clippy/test/release-size on
 push/PR to `main` + `rust-rewrite`; Python/Bun baseline jobs are
 conservative (non-blocking) until proven green on GitHub runners.
 
-## Status 2026-12-25 (coordinator integration)
+## Status 2026-12-25 (completion fronts)
 
-Rust workspace: 22,881 LOC across 6 crates. `cargo test --workspace`:
-127 passed (core 49, device 7, protocol 7, server 25, tui 32, cli 7).
+Rust workspace: `cargo test --workspace` 161 passed, 0 failed
+(core 49, device 7+11, protocol 6+7, server 33, tui 41, cli 7).
 `cargo clippy --workspace --all-targets -- -D warnings`: clean.
-Release binary `target/release/muse-cli-bridge`: 8,907,384 bytes.
-Smoke-proven on the operator PC: `--help`, `doctor` (live engine health),
-`route --explain`, hidden `bridge` JSON-lines (ping/status/shutdown),
-`device status --json`, `device autostart status --json`, `tool list`
-(16 tools), MCP stdio initialize + tools/list.
+`cargo fmt --all -- --check`: clean.
 
-Done and tested: bridge-core; bridge-device 39 commands + framing/lock/
-dedupe; bridge-server HTTP (3 routes) + MCP (16 tools) + tools/hooks/
-automations; bridge-tui (fake transport + TestBackend); bridge-protocol
-official engine (fake-muse stream), CDP engine, router with fallback,
-Noise_XX handshake/transport roundtrip between local peers, 402-route
-table, TUI bridge 53 methods with validation/fixed errors; CLI exec/
-chat REPL/chat --pro (Rust TUI over `bridge`)/serve/device mode/
-approvals/approve/status/autostart/register (local).
+Done and proven:
+- Noise gateway client in Rust: cookie formats (JSON/Netscape/k=v),
+  HTTPS auth api/session -> auth/check -> hatch/token + VM wake,
+  websocket + Noise_XX handshake, protobuf envelopes mirroring the
+  vendored desc0/desc1 descriptors (golden frames), chunk reassembly,
+  _open/_exchange/_request over the 402-route table (path placeholders,
+  requestBody/streamMode), chat baseline+history polling with preview
+  deltas/final seq/activity, lists (goals/ideas/feed/sessions), raw
+  routes, subscribe. Offline integration test: local auth mock +
+  websocket Noise responder + goals read, all status 200.
+  TUI bridge read/write surfaces run natively over Noise with the
+  muse-cli delegation as fallback; hidden device_* methods
+  (status/approvals/approve/mode/workspaces) implemented locally.
+- Device link live: daemon/refresh/enroll/register implemented;
+  isolated node registered live (online, 39 commands), real invokes
+  (bridge.health/code.read/code.write/system.run), lock refusal,
+  on-request approval created and granted via the Rust CLI, journal
+  dedupe. Running Python daemon untouched and online throughout.
+- Automations: real command execution (/bin/sh -c, output discarded,
+  timeout + process-group kill), due/reschedule/disable, flock claim,
+  secret-free audit (digest only), Python record shape preserved.
+- TUI in a real PTY: markdown renderer, cards/files/choices,
+  copy-on-click, user bubble, typewriter, kitty keyboard
+  (Ctrl+Shift+G), demo transport + bin; automated PTY test and tmux
+  manual proof (palette 53, composer send, mouse, approvals, clean
+  exit). Bridge stdio ping/status/shutdown proven.
 
-NOT done (explicit TODO in code, never fake success):
-- Noise gateway websocket exchange + chat/history/list native calls.
-  Blocker: Python auth uses curl_cffi Chrome TLS impersonation;
-  reqwest/rustls fingerprint differs, live proof pending with a
-  separate node id. `NoiseEngine::chat` returns fixed 503 meanwhile;
-  TUI read surfaces delegate to installed `muse-cli` subprocess.
-- Device gateway link: `device daemon/refresh/enroll` return explicit
-  TODO errors. Framing/commands exist; live registration not proven;
-  running Python daemon untouched.
-- Protobuf descriptor parity beyond the framing fields implemented.
-- TUI not yet proven in a real interactive terminal against the live
-  gateway; markdown/cards rendering is simplified.
-- Automation real command execution (digest-only store today).
+NOT done (explicit, never fake success):
+- Noise gateway LIVE exchange: blocked on expired credentials.
+  Evidence 2026-12-25: Rust probe `api/session status=401`; the
+  Python curl_cffi Chrome-impersonation path and `muse-cli status`
+  return the same 401 (cookie file dated 2026-12-07). It is not a
+  rustls fingerprint refusal. Next step: operator re-exports the
+  muse.ai login (`muse-cli auth export` needs agent-browser, or
+  the manual hatch_sess line), then run
+  `cargo run -p bridge-protocol --example noise_live -- sessions.list --chat`.
+- Device enroll/refresh LIVE: implemented + offline-proven; enroll
+  needs the operator OTP, refresh would rotate the running daemon's
+  single-use token. Next step: enroll on an isolated config dir, or
+  authorize refresh in a maintenance window.
+- TUI Ready path against the live gateway (depends on the Noise
+  credential above); failure path proven.
 
-Python/Bun are NOT removed. Next step: live Noise gateway proof with a
-separate node id (auth fingerprint check first), then device link
-registration proof, then flip remaining rows and only then remove
-Python/Bun in the final parity commit.
+Python/Bun are NOT removed and the running daemon is NOT swapped:
+removal/swap only after the live Noise exchange and enroll/refresh
+proofs above. The swap step is: build release, stop Python daemon,
+start `muse-cli-bridge device daemon` with the same config dir,
+verify node online + invoke, then remove Python/Bun in the final
+parity commit. No merge to main without a new order.

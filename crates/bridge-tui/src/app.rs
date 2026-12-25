@@ -2,9 +2,10 @@
 //! mouse handling, and the terminal run loop.
 
 use crate::controller::Controller;
+use crate::fake::demo_transport;
 use crate::keys::attach_overlay;
 use crate::labels::GoAction;
-use crate::protocol::Chat;
+use crate::protocol::{Chat, Message};
 use crate::spawn::{BridgeSpawnConfig, SpawnTransport};
 use crate::store::*;
 use crate::theme::ThemeName;
@@ -60,17 +61,38 @@ pub enum MouseAction {
     EventReplay(i64),
     ListItem(usize),
     RetryPending(String),
+    /// ⧉ copy label / right-click on a transcript message (Bun parity).
+    CopyMessage(Box<Message>),
+    /// File chip click: approval-gated download (Bun `FileChips`).
+    DownloadFile(String),
+    /// Card click: open its URL in the browser (Bun `WidgetCard`).
+    OpenUrl(String),
+    /// Choice chip / welcome suggestion click: send it (Bun `Choices`).
+    SendChoice(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HitArea {
     pub rect: Rect,
     pub action: MouseAction,
+    /// True when this area answers the right mouse button (copy).
+    pub right: bool,
 }
 
 impl HitArea {
     pub fn new(rect: Rect, action: MouseAction) -> Self {
-        HitArea { rect, action }
+        HitArea {
+            rect,
+            action,
+            right: false,
+        }
+    }
+    pub fn right_click(rect: Rect, action: MouseAction) -> Self {
+        HitArea {
+            rect,
+            action,
+            right: true,
+        }
     }
     pub fn contains(&self, column: u16, row: u16) -> bool {
         column >= self.rect.x
@@ -88,6 +110,11 @@ pub struct App {
     pub tick: u64,
     pub width: u16,
     pub height: u16,
+    /// Typewriter reveal for the streaming draft (Bun `useTypewriter`):
+    /// which draft, how many chars are shown, at which tick it advanced.
+    draft_key: Option<String>,
+    draft_shown: usize,
+    draft_tick: u64,
 }
 
 impl App {
@@ -98,6 +125,9 @@ impl App {
             tick: 0,
             width: 140,
             height: 40,
+            draft_key: None,
+            draft_shown: 0,
+            draft_tick: 0,
         }
     }
 
@@ -120,8 +150,41 @@ impl App {
         let area = frame.area();
         self.width = area.width;
         self.height = area.height;
-        let state = self.controller.state();
+        let mut state = self.controller.state();
+        self.apply_typewriter(&mut state);
         crate::ui::render(frame, &state, &mut self.hits, self.tick);
+    }
+
+    /// Reveal streamed draft text at a pace that catches up with the
+    /// backlog (Bun: every 33ms, step `max(2, backlog/8)`; the run loop
+    /// ticks every 70ms, so the step here is `max(4, backlog/4)`).
+    fn apply_typewriter(&mut self, state: &mut State) {
+        let Some(draft) = &mut state.draft else {
+            self.draft_key = None;
+            self.draft_shown = 0;
+            return;
+        };
+        let key = format!("{}:{}", draft.seq, draft.id);
+        let total = draft.text.chars().count();
+        if self.draft_key.as_deref() != Some(key.as_str()) {
+            self.draft_key = Some(key);
+            self.draft_shown = 0;
+            self.draft_tick = self.tick;
+            // First frame already shows the first step, never a blank.
+            self.draft_shown = total.min(4.max(total / 4));
+        } else if self.tick > self.draft_tick {
+            for _ in self.draft_tick..self.tick {
+                if self.draft_shown >= total {
+                    break;
+                }
+                let backlog = total - self.draft_shown;
+                self.draft_shown += 4.max(backlog / 4);
+            }
+            self.draft_tick = self.tick;
+        }
+        if self.draft_shown < total {
+            draft.text = draft.text.chars().take(self.draft_shown).collect();
+        }
     }
 
     pub async fn handle_key(&mut self, key: KeyEvent) {
@@ -151,12 +214,16 @@ impl App {
         }
     }
 
-    fn hit(&self, column: u16, row: u16) -> Option<MouseAction> {
+    fn hit(&self, column: u16, row: u16, right: bool) -> Option<MouseAction> {
         // Later hits were drawn on top (overlays, buttons).
         self.hits
             .iter()
             .rev()
-            .find(|h| h.contains(column, row) && !matches!(h.action, MouseAction::Region(_)))
+            .find(|h| {
+                h.right == right
+                    && h.contains(column, row)
+                    && !matches!(h.action, MouseAction::Region(_))
+            })
             .map(|h| h.action.clone())
     }
 
@@ -172,7 +239,12 @@ impl App {
             MouseEventKind::ScrollDown => self.scroll(mouse.column, mouse.row, 3),
             MouseEventKind::ScrollUp => self.scroll(mouse.column, mouse.row, -3),
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(action) = self.hit(mouse.column, mouse.row) {
+                if let Some(action) = self.hit(mouse.column, mouse.row, false) {
+                    self.run_mouse_action(action).await;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(action) = self.hit(mouse.column, mouse.row, true) {
                     self.run_mouse_action(action).await;
                 }
             }
@@ -369,6 +441,12 @@ impl App {
                 });
             }
             MouseAction::RetryPending(key) => ctl.retry_pending(&key).await,
+            MouseAction::CopyMessage(message) => {
+                ctl.copy_message(&message);
+            }
+            MouseAction::DownloadFile(path) => ctl.download(&path),
+            MouseAction::OpenUrl(url) => ctl.open_url(&url),
+            MouseAction::SendChoice(text) => ctl.send(&text, &[]).await,
         }
     }
 }
@@ -404,9 +482,28 @@ impl TuiConfig {
 }
 
 /// Spawn the bridge child and run the TUI until quit.
-pub async fn run_tui(config: TuiConfig) -> anyhow::Result<()> {
+///
+/// `MUSE_CLI_TUI_FAKE=1` / `MUSE_CLI_DEMO=1` select the seeded offline
+/// demo transport instead (Bun `main.tsx` parity): no child process, no
+/// network, no credentials.
+pub async fn run_tui(mut config: TuiConfig) -> anyhow::Result<()> {
+    if std::env::var("MUSE_CLI_TUI_FAKE").as_deref() == Ok("1")
+        || std::env::var("MUSE_CLI_DEMO").as_deref() == Ok("1")
+    {
+        config.demo = true;
+        return run_tui_with_transport(demo_transport(), config).await;
+    }
     let transport = SpawnTransport::spawn(&config.bridge);
     run_tui_with_transport(transport, config).await
+}
+
+/// Run the TUI against the seeded demo bridge (PTY proof / screenshots).
+pub async fn run_tui_demo() -> anyhow::Result<()> {
+    let config = TuiConfig {
+        demo: true,
+        ..TuiConfig::default()
+    };
+    run_tui_with_transport(demo_transport(), config).await
 }
 
 /// Run the TUI over any transport (fake in tests/demo, spawn in prod).
@@ -422,15 +519,27 @@ pub async fn run_tui_with_transport(
     let controller = Controller::new(BridgeClient::new(transport), store);
     let mut app = App::new(controller.clone());
 
+    install_panic_hook();
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    crossterm::execute!(
+    // PushKeyboardEnhancementFlags (kitty protocol) is what lets a real
+    // terminal report Ctrl+Shift+G/C/T/A as distinct chords; without it
+    // they collapse onto Ctrl+G/C/T/A and the deny/copy/trace/mode
+    // shortcuts are unreachable outside TestBackend. Terminals without
+    // support ignore the sequence.
+    if let Err(e) = crossterm::execute!(
         stdout,
         crossterm::terminal::EnterAlternateScreen,
         crossterm::event::EnableMouseCapture,
         crossterm::event::EnableBracketedPaste,
+        crossterm::event::PushKeyboardEnhancementFlags(
+            crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        ),
         crossterm::terminal::SetTitle("muse")
-    )?;
+    ) {
+        restore_terminal(&mut stdout);
+        return Err(e.into());
+    }
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = ratatui::Terminal::new(backend)?;
 
@@ -478,16 +587,37 @@ pub async fn run_tui_with_transport(
     };
 
     controller.bridge.close().await;
-    crossterm::terminal::disable_raw_mode()?;
-    crossterm::execute!(
-        terminal.backend_mut(),
+    restore_terminal(terminal.backend_mut());
+    let _ = terminal.show_cursor();
+    result
+}
+
+/// Best-effort terminal restore: every step is attempted even when an
+/// earlier one fails, so the shell is never left in raw mode or the
+/// alternate screen because one escape write errored.
+fn restore_terminal<W: std::io::Write>(out: &mut W) {
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = crossterm::execute!(
+        out,
+        crossterm::event::PopKeyboardEnhancementFlags,
         crossterm::event::DisableBracketedPaste,
         crossterm::event::DisableMouseCapture,
         crossterm::terminal::LeaveAlternateScreen,
         crossterm::terminal::SetTitle("")
-    )?;
-    terminal.show_cursor()?;
-    result
+    );
+}
+
+fn install_panic_hook() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let mut stdout = std::io::stdout();
+            restore_terminal(&mut stdout);
+            original(info);
+        }));
+    });
 }
 
 /// Convenience for the binary crate: default config, spawn bridge.

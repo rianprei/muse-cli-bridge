@@ -27,9 +27,9 @@ impl Default for BridgeSpawnConfig {
         BridgeSpawnConfig {
             program: std::env::var("MUSE_CLI_BRIDGE_BIN")
                 .unwrap_or_else(|_| "muse-cli-bridge".to_string()),
-            // TODO(coordinator): name the Rust binary's JSON-lines bridge
-            // subcommand here once crates/muse-cli-bridge defines it.
-            args: Vec::new(),
+            // The Rust binary's hidden JSON-lines bridge subcommand
+            // (`muse-cli-bridge bridge`, 53 methods over stdio).
+            args: vec!["bridge".to_string()],
             env: Vec::new(),
             cwd: None,
             stderr_log: Some(default_log_path()),

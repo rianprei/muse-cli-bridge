@@ -1661,6 +1661,37 @@ impl Controller {
         );
     }
 
+    /// Open a card/link URL in the system browser (`openUrl` in the Bun
+    /// controller). Only http(s) URLs are handed to the opener, as argv
+    /// (never a shell), and the toast never echoes the URL back.
+    pub fn open_url(&self, url: &str) {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return;
+        }
+        let mut command = if cfg!(target_os = "macos") {
+            let mut c = std::process::Command::new("open");
+            c.arg(url);
+            c
+        } else if cfg!(target_os = "windows") {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/c", "start", "", url]);
+            c
+        } else {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(url);
+            c
+        };
+        match command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => self.toast("Opened in your browser", ToastLevel::Info),
+            Err(_) => self.toast("Couldn't open a browser.", ToastLevel::Error),
+        }
+    }
+
     pub fn download(&self, path: &str) {
         self.request_approval(
             "download",

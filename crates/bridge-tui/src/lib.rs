@@ -19,6 +19,7 @@ pub mod fake;
 pub mod format;
 pub mod keys;
 pub mod labels;
+pub mod markdown;
 pub mod methods;
 pub mod overlays;
 pub mod panels;
@@ -30,11 +31,12 @@ pub mod transport;
 pub mod ui;
 
 pub use app::{
-    run_tui, run_tui_default, run_tui_with_transport, App, HitArea, MouseAction, TuiConfig,
+    run_tui, run_tui_default, run_tui_demo, run_tui_with_transport, App, HitArea, MouseAction,
+    TuiConfig,
 };
 pub use clipboard::{copy_text, osc52_payload, CopyResult};
 pub use controller::Controller;
-pub use fake::FakeTransport;
+pub use fake::{demo_transport, FakeTransport};
 pub use methods::{filter_methods, required_params, METHODS};
 pub use protocol::{ApprovalMode, BridgeError, Chat, DeviceApproval, Message, Role, Session};
 pub use spawn::{BridgeSpawnConfig, SpawnTransport};

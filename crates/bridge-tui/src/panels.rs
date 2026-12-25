@@ -4,12 +4,13 @@
 use crate::app::{HitArea, MouseAction, ScrollRegion};
 use crate::format::*;
 use crate::labels::{slash_matches, web};
+use crate::markdown::markdown_lines;
 use crate::protocol::{Message, Role};
 use crate::store::*;
 use crate::theme::Palette;
 use crate::ui::{bold, gradient_spans, style, wrap_text};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
@@ -19,6 +20,38 @@ type Row = (Line<'static>, Option<MouseAction>);
 fn row(line: Line<'static>) -> Row {
     (line, None)
 }
+
+/// One transcript line plus its mouse targets: left-click actions with
+/// (offset, width) inside the line, and an optional right-click action
+/// covering the whole line (copy, Bun parity).
+struct TRow {
+    line: Line<'static>,
+    actions: Vec<(MouseAction, u16, u16)>,
+    right: Option<MouseAction>,
+}
+
+fn trow(line: Line<'static>) -> TRow {
+    TRow {
+        line,
+        actions: Vec::new(),
+        right: None,
+    }
+}
+
+fn trow_action(line: Line<'static>, action: MouseAction, offset: u16, width: u16) -> TRow {
+    TRow {
+        line,
+        actions: vec![(action, offset, width)],
+        right: None,
+    }
+}
+
+const SUGGESTIONS: [&str; 4] = [
+    "What's on my plate today?",
+    "What did I miss while I was away?",
+    "Help me plan the week ahead",
+    "Give me three ideas for this weekend",
+];
 
 pub fn render_transcript(
     frame: &mut Frame,
@@ -33,62 +66,103 @@ pub fn render_transcript(
         MouseAction::Region(ScrollRegion::Transcript),
     ));
     let width = area.width.saturating_sub(4).max(10) as usize;
-    let mut rows: Vec<Row> = Vec::new();
+    let mut rows: Vec<TRow> = Vec::new();
     let empty = !state.history_loading
         && state.messages.is_empty()
         && state.draft.is_none()
         && state.thinking_since_ms.is_none()
         && state.pending.is_empty();
     if empty {
-        rows.push(row(Line::raw("")));
+        rows.push(trow(Line::raw("")));
         let greeting = if state.chat.session_id.is_none() {
             "Hi, I'm your Muse.".to_string()
         } else {
             format!("“{}”", state.chat.title)
         };
-        rows.push(row(Line::from(gradient_spans(&greeting, 0.0, false, true))));
-        rows.push(row(Line::raw("")));
-        rows.push(row(Line::styled(
-            "Ask anything, or press Ctrl+K for bridge commands.",
+        rows.push(trow(Line::from(gradient_spans(
+            &greeting, 0.0, false, true,
+        ))));
+        rows.push(trow(Line::raw("")));
+        rows.push(trow(Line::styled(
+            if state.chat.session_id.is_none() {
+                "Ask me anything, or try one of these:"
+            } else {
+                "A fresh side chat. Try one of these:"
+            },
             style(p.text_muted),
+        )));
+        rows.push(trow(Line::raw("")));
+        for (i, suggestion) in SUGGESTIONS.iter().enumerate() {
+            let label = format!("╭─ ✦ {suggestion} ─╮");
+            let w = display_width(&label) as u16;
+            let color = crate::theme::gradient_at(i as f32 / SUGGESTIONS.len() as f32);
+            rows.push(trow_action(
+                Line::from(vec![
+                    Span::styled("╭─ ", style(p.divider)),
+                    Span::styled("✦ ", style(color)),
+                    Span::styled(suggestion.to_string(), style(p.text)),
+                    Span::styled(" ─╮", style(p.divider)),
+                ]),
+                MouseAction::SendChoice(suggestion.to_string()),
+                0,
+                w,
+            ));
+        }
+        rows.push(trow(Line::raw("")));
+        rows.push(trow(Line::styled(
+            "Ctrl+K for bridge commands · F1 for keys",
+            style(p.text_faint),
         )));
     }
     if state.history_loading && state.messages.is_empty() {
         for i in 0..4 {
-            rows.push(row(Line::styled(
+            rows.push(trow(Line::styled(
                 "█".repeat((width / 2).saturating_sub(i * 3).max(8)),
                 style(p.card),
             )));
-            rows.push(row(Line::raw("")));
+            rows.push(trow(Line::raw("")));
         }
     }
     let mut last_day = String::new();
     for message in &state.messages {
         let day = web_day_label(message.at_ms, now_ms());
         if !day.is_empty() && day != last_day {
-            rows.push(row(Line::styled(
-                format!("── {day} ──"),
+            let label = format!("──── {day} ────");
+            let pad = width.saturating_sub(display_width(&label)) / 2;
+            rows.push(trow(Line::styled(
+                format!("{}{label}", " ".repeat(pad)),
                 style(p.text_faint),
             )));
-            rows.push(row(Line::raw("")));
+            rows.push(trow(Line::raw("")));
             last_day = day;
         }
         message_rows(&mut rows, message, state, width, false, tick);
     }
     for pending in &state.pending {
-        rows.push(row(Line::styled("You", bold(p.link))));
-        for line in wrap_text(&pending.text, width) {
-            rows.push(row(user_bubble_line(p, &line, width)));
+        let bg = if pending.failed {
+            Color::Rgb(0x5a, 0x1a, 0x24)
+        } else {
+            Color::Rgb(0x2d, 0x5b, 0xb8)
+        };
+        for line in user_bubble_rows(p, &pending.text, width, bg) {
+            rows.push(trow(line));
         }
         if pending.failed {
-            rows.push((
-                Line::styled("Not sent · click to retry", style(p.red)),
-                Some(MouseAction::RetryPending(pending.key.clone())),
+            let label = "Not sent · click to retry";
+            let offset = width.saturating_sub(display_width(label)) as u16;
+            rows.push(trow_action(
+                Line::styled(
+                    format!("{}{label}", " ".repeat(offset as usize)),
+                    style(p.red),
+                ),
+                MouseAction::RetryPending(pending.key.clone()),
+                offset,
+                display_width(label) as u16,
             ));
         } else {
-            rows.push(row(Line::styled("Sending…", style(p.text_faint))));
+            rows.push(trow(right_aligned("Sending…", width, style(p.text_faint))));
         }
-        rows.push(row(Line::raw("")));
+        rows.push(trow(Line::raw("")));
     }
     if !state.activities.is_empty() && state.awaiting {
         for activity in &state.activities {
@@ -97,7 +171,7 @@ pub fn render_transcript(
             } else {
                 activity.status_title.clone()
             };
-            rows.push(row(Line::from(vec![
+            rows.push(trow(Line::from(vec![
                 Span::styled(format!("{} ", spinner(tick)), style(p.link)),
                 Span::styled(
                     truncate(&label, width.saturating_sub(4)),
@@ -113,10 +187,14 @@ pub fn render_transcript(
             .thinking_since_ms
             .map(|since| ((now_ms() - since).max(0) / 1000) as u64)
             .unwrap_or(0);
-        rows.push(row(Line::from(vec![
+        rows.push(trow(Line::from(vec![
             Span::styled(format!("{} ", spinner(tick)), style(p.link)),
             Span::styled(
-                format!("Muse is thinking… {secs}s"),
+                if secs >= 3 {
+                    format!("Muse is thinking…  {secs}s")
+                } else {
+                    "Muse is thinking…".to_string()
+                },
                 style(p.text_muted).add_modifier(Modifier::ITALIC),
             ),
         ])));
@@ -131,20 +209,32 @@ pub fn render_transcript(
             .min(total.saturating_sub(visible.min(total)))
     };
     let mut lines = Vec::new();
-    for (i, (line, action)) in rows.into_iter().enumerate() {
+    for (i, trow) in rows.into_iter().enumerate() {
         if i >= offset && i < offset + visible {
-            if let Some(action) = action {
+            let y = area.y + (i - offset) as u16;
+            for (action, x_off, w) in trow.actions {
                 hits.push(HitArea::new(
                     Rect {
+                        x: area.x + 2 + x_off,
+                        y,
+                        width: w.min(area.width.saturating_sub(4 + x_off)),
+                        height: 1,
+                    },
+                    action,
+                ));
+            }
+            if let Some(action) = trow.right {
+                hits.push(HitArea::right_click(
+                    Rect {
                         x: area.x + 2,
-                        y: area.y + (i - offset) as u16,
+                        y,
                         width: area.width.saturating_sub(4),
                         height: 1,
                     },
                     action,
                 ));
             }
-            lines.push(line);
+            lines.push(trow.line);
         }
     }
     frame.render_widget(
@@ -157,16 +247,42 @@ pub fn render_transcript(
     );
 }
 
-fn user_bubble_line(p: Palette, text: &str, width: usize) -> Line<'static> {
-    let padded = format!(" {} ", pad_end(text, width.saturating_sub(2)));
-    Line::from(Span::styled(
-        padded,
-        Style::default().fg(p.user_text).bg(p.user_bubble),
-    ))
+fn right_aligned(text: &str, width: usize, style: Style) -> Line<'static> {
+    let pad = width.saturating_sub(display_width(text));
+    Line::from(vec![
+        Span::raw(" ".repeat(pad)),
+        Span::styled(text.to_string(), style),
+    ])
+}
+
+/// User bubble hugging the right edge (Bun `UserMessage`: alignItems
+/// flex-end, paddingLeft 10, paddingX 2), sized to its longest line.
+fn user_bubble_rows(p: Palette, text: &str, width: usize, bg: Color) -> Vec<Line<'static>> {
+    let wrap_w = width.saturating_sub(14).max(10);
+    let wrapped = wrap_text(text, wrap_w);
+    let bubble_w = wrapped
+        .iter()
+        .map(|l| display_width(l) + 4)
+        .max()
+        .unwrap_or(4)
+        .min(width);
+    let indent = width.saturating_sub(bubble_w);
+    wrapped
+        .iter()
+        .map(|line| {
+            Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(
+                    format!("  {}  ", pad_end(line, bubble_w.saturating_sub(4))),
+                    Style::default().fg(p.user_text).bg(bg),
+                ),
+            ])
+        })
+        .collect()
 }
 
 fn message_rows(
-    rows: &mut Vec<Row>,
+    rows: &mut Vec<TRow>,
     message: &Message,
     state: &State,
     width: usize,
@@ -174,14 +290,18 @@ fn message_rows(
     tick: u64,
 ) {
     let p = state.theme_mode.palette();
+    let start = rows.len();
     match message.role {
         Role::User => {
-            rows.push(row(Line::from(vec![
-                Span::styled("You", bold(p.link)),
-                Span::styled(format!("  {}", clock(message.at_ms)), style(p.text_faint)),
-            ])));
-            for line in wrap_text(&message.text, width.saturating_sub(2)) {
-                rows.push(row(user_bubble_line(p, &line, width)));
+            file_chip_rows(rows, message, p, width, true);
+            if !message.text.trim().is_empty() {
+                for line in user_bubble_rows(p, &message.text, width, p.user_bubble) {
+                    rows.push(trow(line));
+                }
+                let at = clock(message.at_ms);
+                if !at.is_empty() {
+                    rows.push(trow(right_aligned(&at, width, style(p.text_faint))));
+                }
             }
         }
         Role::Assistant => {
@@ -196,87 +316,226 @@ fn message_rows(
                     format!("  {}", clock(message.at_ms)),
                     style(p.text_faint),
                 ));
-                rows.push(row(Line::from(header)));
+                if message.push {
+                    header.push(Span::styled("  · update", style(p.text_faint)));
+                }
+                if streaming || message.text.trim().is_empty() {
+                    rows.push(trow(Line::from(header)));
+                } else {
+                    let copy = "⧉ copy";
+                    let used: usize = header.iter().map(|s| display_width(&s.content)).sum();
+                    let pad = width.saturating_sub(used + display_width(copy));
+                    header.push(Span::raw(" ".repeat(pad)));
+                    header.push(Span::styled(copy, style(p.text_faint)));
+                    rows.push(trow_action(
+                        Line::from(header),
+                        MouseAction::CopyMessage(Box::new(message.clone())),
+                        (width - display_width(copy)) as u16,
+                        display_width(copy) as u16,
+                    ));
+                }
             }
             if !message.text.trim().is_empty() {
-                let text = if streaming {
-                    format!("{}▌", message.text)
-                } else {
-                    message.text.clone()
-                };
-                for line in wrap_text(&text, width) {
-                    rows.push(row(Line::styled(line, style(p.text))));
+                let mut lines = markdown_lines(&message.text, width.saturating_sub(2), p);
+                if streaming {
+                    if let Some(last) = lines.last_mut() {
+                        last.spans.push(Span::styled("▌", style(p.link)));
+                    }
                 }
+                for line in lines {
+                    let mut spans = vec![Span::raw("  ")];
+                    spans.extend(line.spans);
+                    rows.push(trow(Line::from(spans)));
+                }
+            }
+            file_chip_rows(rows, message, p, width, false);
+            card_rows(rows, message, p, width);
+            if !streaming {
+                choice_rows(rows, message, p, width);
             }
         }
     }
+    if !message.text.trim().is_empty() {
+        for trow in &mut rows[start..] {
+            trow.right = Some(MouseAction::CopyMessage(Box::new(message.clone())));
+        }
+    }
+    rows.push(trow(Line::raw("")));
+}
+
+fn file_chip_rows(rows: &mut Vec<TRow>, message: &Message, p: Palette, width: usize, end: bool) {
     for file in &message.files {
-        let label = file.label.clone().unwrap_or_else(|| file_name(&file.path));
-        let size = bytes(file.byte_len);
-        rows.push(row(Line::styled(
-            format!(
-                "▤ {label}{}",
-                if size.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {size}")
-                }
-            ),
-            style(p.link),
-        )));
-    }
-    if let Some(card) = &message.card {
-        let icon = match card.kind.as_str() {
-            "internal_link_action_card" => "⚙",
-            _ => "◇",
+        let kind = file.kind.as_deref().unwrap_or("file").trim_end_matches('s');
+        let icon = match kind {
+            "image" => "▣",
+            "video" => "▶",
+            "audio" => "♪",
+            "link" => "↗",
+            _ => "▤",
         };
-        rows.push(row(Line::styled(
-            format!(
-                "╭─ {icon} {}",
-                truncate(&card.title, width.saturating_sub(6))
-            ),
-            style(p.divider),
-        )));
-        if let Some(subtitle) = &card.subtitle {
-            rows.push(row(Line::styled(
-                format!("│  {}", truncate(subtitle, width.saturating_sub(4))),
-                style(p.text_muted),
-            )));
+        let name = truncate(
+            &file.label.clone().unwrap_or_else(|| file_name(&file.path)),
+            36,
+        );
+        let meta = [kind.to_string(), bytes(file.byte_len)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let label_w = display_width(&format!("{icon} {name}  {meta}  ⤓")).min(width);
+        let offset = if end {
+            width.saturating_sub(label_w)
+        } else {
+            2
+        };
+        rows.push(trow_action(
+            Line::from(vec![
+                Span::raw(" ".repeat(offset)),
+                Span::styled(format!("{icon} "), style(p.link)),
+                Span::styled(name, style(p.text)),
+                Span::styled(format!("  {meta}"), style(p.text_muted)),
+                Span::styled("  ⤓", style(p.link)),
+            ]),
+            MouseAction::DownloadFile(file.path.clone()),
+            offset as u16,
+            label_w as u16,
+        ));
+    }
+}
+
+fn card_rows(rows: &mut Vec<TRow>, message: &Message, p: Palette, width: usize) {
+    let Some(card) = &message.card else { return };
+    let icon = match card.kind.as_str() {
+        "external_link" => "↗",
+        "internal_link_action_card" => "⚙",
+        "space_build_completed" => "✦",
+        "browser_task" => "◎",
+        _ => "▤",
+    };
+    let icon_color = if card.kind == "browser_task" {
+        p.purple
+    } else {
+        p.link
+    };
+    let (status_label, status_color) = match card.status.as_deref() {
+        Some("completed") => ("✓ done".to_string(), p.green),
+        Some("failed") => ("✕ failed".to_string(), p.red),
+        Some("stopped") => ("■ stopped".to_string(), p.text_muted),
+        Some(other) => (format!("● {other}"), p.yellow),
+        None => (String::new(), p.text_muted),
+    };
+    let title = truncate(
+        &card.title,
+        width.saturating_sub(8 + display_width(&status_label)),
+    );
+    let mut title_spans = vec![
+        Span::styled("╭─ ", style(p.divider)),
+        Span::styled(format!("{icon} "), style(icon_color)),
+        Span::styled(title, bold(p.text)),
+    ];
+    if !status_label.is_empty() {
+        title_spans.push(Span::styled(
+            format!("  {status_label}"),
+            style(status_color),
+        ));
+    }
+    let title_line = Line::from(title_spans);
+    match &card.url {
+        Some(url) => rows.push(trow_action(
+            title_line,
+            MouseAction::OpenUrl(url.clone()),
+            0,
+            width as u16,
+        )),
+        None => rows.push(trow(title_line)),
+    }
+    if let Some(subtitle) = &card.subtitle {
+        for line in wrap_text(&truncate(subtitle, 240), width.saturating_sub(4).max(10)) {
+            rows.push(trow(Line::from(vec![
+                Span::styled("│  ", style(p.divider)),
+                Span::styled(line, style(p.text_muted)),
+            ])));
         }
-        let where_ = card.url.as_ref().map(|u| host(u)).or_else(|| {
-            if card.kind == "internal_link_action_card" {
-                Some("Finish this in the Muse app".to_string())
+    }
+    let where_ = card.url.as_ref().map(|u| (host(u), true)).or_else(|| {
+        if card.kind == "internal_link_action_card" {
+            Some(("Finish this in the Muse app".to_string(), false))
+        } else {
+            None
+        }
+    });
+    if let Some((where_, is_url)) = where_ {
+        let label = if is_url {
+            format!("│  {where_}  ↗")
+        } else {
+            format!("│  {where_}")
+        };
+        let line = Line::styled(label, style(if is_url { p.link } else { p.text_faint }));
+        match &card.url {
+            Some(url) => rows.push(trow_action(
+                line,
+                MouseAction::OpenUrl(url.clone()),
+                0,
+                width as u16,
+            )),
+            None => rows.push(trow(line)),
+        }
+    }
+    rows.push(trow(Line::styled("╰─", style(p.divider))));
+}
+
+fn choice_rows(rows: &mut Vec<TRow>, message: &Message, p: Palette, width: usize) {
+    for choice in &message.choices {
+        let chosen = choice.selected.clone();
+        let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+        let mut actions: Vec<(MouseAction, u16, u16)> = Vec::new();
+        let mut x = 2usize;
+        for (i, option) in choice.options.iter().enumerate() {
+            let mine = chosen.as_deref() == Some(option.as_str());
+            let marker = if mine { "✓" } else { "↳" };
+            let chip_w = display_width(&format!("╭─ {marker} {option} ─╮"));
+            if x > 2 && x + chip_w > width {
+                rows.push(TRow {
+                    line: Line::from(spans),
+                    actions,
+                    right: None,
+                });
+                spans = vec![Span::raw("  ")];
+                actions = Vec::new();
+                x = 2;
+            }
+            let marker_color = if mine {
+                p.link
+            } else if chosen.is_some() {
+                p.text_faint
             } else {
-                None
+                crate::theme::gradient_at(i as f32 / choice.options.len().max(1) as f32)
+            };
+            let text_color = if mine || chosen.is_none() {
+                p.text
+            } else {
+                p.text_faint
+            };
+            spans.push(Span::styled("╭─ ", style(p.divider)));
+            spans.push(Span::styled(format!("{marker} "), style(marker_color)));
+            spans.push(Span::styled(option.clone(), style(text_color)));
+            spans.push(Span::styled(" ─╮", style(p.divider)));
+            spans.push(Span::raw(" "));
+            if chosen.is_none() {
+                actions.push((
+                    MouseAction::SendChoice(option.clone()),
+                    x as u16,
+                    chip_w as u16,
+                ));
             }
+            x += chip_w + 1;
+        }
+        rows.push(TRow {
+            line: Line::from(spans),
+            actions,
+            right: None,
         });
-        if let Some(where_) = where_ {
-            rows.push(row(Line::styled(format!("│  {where_}"), style(p.link))));
-        }
-        if let Some(status) = &card.status {
-            rows.push(row(Line::styled(
-                format!("│  {status}"),
-                style(p.text_faint),
-            )));
-        }
-        rows.push(row(Line::styled("╰─", style(p.divider))));
     }
-    if !streaming {
-        for choice in &message.choices {
-            for option in &choice.options {
-                let selected = choice.selected.as_deref() == Some(option.as_str());
-                rows.push(row(Line::styled(
-                    format!("{} {option}", if selected { "●" } else { "○" }),
-                    if selected {
-                        bold(p.link)
-                    } else {
-                        style(p.text_soft)
-                    },
-                )));
-            }
-        }
-    }
-    rows.push(row(Line::raw("")));
 }
 
 pub fn render_composer(frame: &mut Frame, area: Rect, state: &State, hits: &mut Vec<HitArea>) {

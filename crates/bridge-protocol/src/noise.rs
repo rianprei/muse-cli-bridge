@@ -1305,17 +1305,17 @@ impl NoiseClient {
             percent_encode(&hatch_token)
         );
         let mut session: Option<WsStream> = None;
-        for attempt in 0..MAX_CONNECT_ATTEMPTS {
+        for delay in WAKE_DELAYS_S.iter().copied().map(Some).chain([None]) {
             match self.open_websocket(&url).await {
                 Ok(ws) => {
                     session = Some(ws);
                     break;
                 }
-                Err(err) if err == "vm_asleep" && attempt < WAKE_DELAYS_S.len() => {
+                Err(err) if err == "vm_asleep" && delay.is_some() => {
                     if !self.auth.wake_vm(&vm_id, &cookies).await {
                         return Err("vm_asleep".into());
                     }
-                    tokio::time::sleep(Duration::from_secs_f64(WAKE_DELAYS_S[attempt])).await;
+                    tokio::time::sleep(Duration::from_secs_f64(delay.unwrap_or_default())).await;
                 }
                 Err(err) => return Err(err),
             }

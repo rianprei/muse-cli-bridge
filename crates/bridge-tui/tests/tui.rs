@@ -188,6 +188,11 @@ fn renders_views_and_streaming_draft() {
         s.draft = Some(Message::new(3, Role::Assistant, "pensando em voz alta", 0));
         s.awaiting = true;
     });
+    // Typewriter reveal: first frame is partial, ticks catch up.
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("pensa▌"), "{screen}");
+    assert!(!screen.contains("pensando em voz alta"), "{screen}");
+    app.tick += 10;
     let screen = render(&mut app, 160, 40);
     assert!(screen.contains("pensando em voz alta▌"), "{screen}");
     assert!(screen.contains("replying"), "{screen}");
@@ -284,6 +289,9 @@ async fn composer_enter_sends_via_fake_and_streams() {
             "seq": 10, "id": "m10", "role": "assistant", "text": "resposta par", "at_ms": 0
         }}),
     );
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("▌"), "{screen}");
+    app.tick += 10;
     let screen = render(&mut app, 160, 40);
     assert!(screen.contains("resposta par▌"), "{screen}");
     app.controller.handle_event(
@@ -470,4 +478,103 @@ async fn slash_menu_and_new_chat_prompt() {
     app.handle_key(key(KeyCode::Enter)).await;
     let new_chat = fake.last_request("new_chat").expect("new_chat dispatched");
     assert_eq!(new_chat["params"]["title"], json!("projeto novo"));
+}
+
+#[tokio::test]
+async fn transcript_markdown_card_files_choices_and_mouse() {
+    let (mut app, fake) = ready_app();
+    let mut rich = Message::new(
+        5,
+        Role::Assistant,
+        "# Plano\n\nFoco em **TUI** e `cargo test`.\n\n- [x] markdown\n- palette",
+        1_700_000_120_000,
+    );
+    rich.files = vec![bridge_tui::protocol::FileRef {
+        path: "relatorio.png".into(),
+        kind: Some("image".into()),
+        label: Some("relatorio.png".into()),
+        byte_len: Some(2048),
+        ..Default::default()
+    }];
+    rich.card = Some(bridge_tui::protocol::Card {
+        id: Some("c1".into()),
+        kind: "browser_task".into(),
+        title: "Pesquisa concluída".into(),
+        subtitle: Some("relatório pronto".into()),
+        url: Some("https://example.com/relatorio".into()),
+        status: Some("completed".into()),
+    });
+    rich.choices = vec![bridge_tui::protocol::Choice {
+        id: "q1".into(),
+        options: vec!["Detalhar".into(), "Resumir".into()],
+        selected: None,
+    }];
+    app.controller.store.update(|s| s.messages = vec![rich]);
+    let screen = render(&mut app, 160, 40);
+    for expected in [
+        "Plano",
+        "Foco em TUI e cargo test.",
+        "☑ markdown",
+        "▣ relatorio.png",
+        "image · 2 KB",
+        "◎ Pesquisa concluída",
+        "✓ done",
+        "example.com  ↗",
+        "↳ Detalhar",
+        "⧉ copy",
+    ] {
+        assert!(screen.contains(expected), "missing {expected:?}\n{screen}");
+    }
+    assert!(!screen.contains("**TUI**"), "markers leaked\n{screen}");
+    // File chip click opens the approval gate, dispatches nothing yet.
+    let event = click(&app, &MouseAction::DownloadFile("relatorio.png".into()));
+    app.handle_mouse(event).await;
+    assert!(matches!(app.state().overlay, Some(Overlay::Approve { .. })));
+    assert!(!fake.sent_methods().contains(&"download".to_string()));
+    app.handle_key(key(KeyCode::Esc)).await;
+    // Choice chip click sends the option through the bridge.
+    render(&mut app, 160, 40);
+    let event = click(&app, &MouseAction::SendChoice("Detalhar".into()));
+    app.handle_mouse(event).await;
+    let send = fake.last_request("send").expect("choice sent");
+    assert_eq!(send["params"]["text"], json!("Detalhar"));
+    // Right-click on the message copies it.
+    render(&mut app, 160, 40);
+    let hit = app
+        .hits
+        .iter()
+        .find(|h| h.right && matches!(h.action, MouseAction::CopyMessage(_)))
+        .expect("right-click copy hit")
+        .clone();
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: hit.rect.x + 2,
+        row: hit.rect.y,
+        modifiers: KeyModifiers::NONE,
+    })
+    .await;
+    assert!(app
+        .state()
+        .last_copied
+        .as_ref()
+        .is_some_and(|(t, _, _)| t.contains("# Plano")));
+}
+
+#[test]
+fn welcome_suggestions_render() {
+    let (mut app, _fake) = ready_app();
+    app.controller.store.update(|s| s.messages.clear());
+    let screen = render(&mut app, 160, 40);
+    for expected in [
+        "Hi, I'm your Muse.",
+        "Ask me anything, or try one of these:",
+        "What's on my plate today?",
+        "Give me three ideas for this weekend",
+    ] {
+        assert!(screen.contains(expected), "missing {expected:?}\n{screen}");
+    }
+    assert!(app
+        .hits
+        .iter()
+        .any(|h| matches!(h.action, MouseAction::SendChoice(_))));
 }

@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use bridge_core::config::{config_dir, read_private_json, write_private_json};
 use bridge_core::workflow::{EventLog, Workflow};
 use bridge_core::{ChatRequest, Engine};
 use futures::StreamExt;
@@ -169,7 +170,104 @@ impl<E: Engine + 'static> TuiBridge<E> {
         self.delegate(method, params).await
     }
 
+    /// Hidden local device methods the TUI calls beside the 53 palette
+    /// methods (muse-tui protocol.ts): status/approvals/approve/mode/
+    /// workspaces over the same 0600 config state the device CLI uses.
+    fn handle_hidden(&mut self, method: &str, params: &Value) -> Option<Value> {
+        let dir = config_dir();
+        let result = match method {
+            "device_status" => {
+                let state = read_private_json(&dir.join("device.json"), 1_000_000);
+                let enrolled = state.as_ref().is_some_and(|v| {
+                    v.get("agent").is_some()
+                        || v.get("registered")
+                            .and_then(|r| r.as_bool())
+                            .unwrap_or(false)
+                });
+                json!({"enrolled": enrolled, "online": false, "local_register": enrolled})
+            }
+            "device_approvals" => json!({"approvals": self.workflow.pending_approvals()}),
+            "device_approve" => {
+                let id = params
+                    .get("approval_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let decision = params
+                    .get("decision")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match self.workflow.approve(id, decision) {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": e.to_string()}),
+                }
+            }
+            "device.mode" => {
+                let path = dir.join("approval.json");
+                if let Some(mode) = params.get("mode").and_then(|v| v.as_str()) {
+                    if !["on-request", "trusted", "auto"].contains(&mode) {
+                        return Some(json!({"error": "invalid approval mode"}));
+                    }
+                    if write_private_json(&path, &json!({"mode": mode})).is_err() {
+                        return Some(json!({"error": "approval mode write failed"}));
+                    }
+                    json!({"mode": mode})
+                } else {
+                    let mode = read_private_json(&path, 100_000)
+                        .and_then(|v| {
+                            v.get("mode")
+                                .and_then(|m| m.as_str())
+                                .map(|m| m.to_string())
+                        })
+                        .filter(|m| ["on-request", "trusted", "auto"].contains(&m.as_str()))
+                        .unwrap_or_else(|| "on-request".into());
+                    json!({"mode": mode})
+                }
+            }
+            "device.workspaces" | "device.workspaces.add" | "device.workspaces.remove" => {
+                let path = dir.join("workspaces.json");
+                let mut roots: Vec<String> = read_private_json(&path, 1_000_000)
+                    .and_then(|v| {
+                        v.get("workspaces")
+                            .or_else(|| v.get("allowed_roots"))
+                            .and_then(|r| r.as_array())
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                    })
+                    .unwrap_or_default();
+                if method != "device.workspaces" {
+                    let target = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    if target.is_empty() || !std::path::Path::new(target).is_absolute() {
+                        return Some(json!({"error": "workspace path must be absolute"}));
+                    }
+                    if method == "device.workspaces.add" {
+                        if !std::path::Path::new(target).is_dir() {
+                            return Some(json!({"error": "workspace path is not a directory"}));
+                        }
+                        if !roots.iter().any(|r| r == target) {
+                            roots.push(target.to_string());
+                        }
+                    } else {
+                        roots.retain(|r| r != target);
+                    }
+                    if write_private_json(&path, &json!({"workspaces": roots})).is_err() {
+                        return Some(json!({"error": "workspaces write failed"}));
+                    }
+                }
+                json!({"roots": roots})
+            }
+            _ => return None,
+        };
+        Some(result)
+    }
+
     pub async fn handle(&mut self, method: &str, params: &Value) -> Value {
+        if let Some(result) = self.handle_hidden(method, params) {
+            return result;
+        }
         if !METHODS.contains(&method) {
             return json!({"error": format!("unknown method: {method}")});
         }

@@ -525,52 +525,76 @@ fn render_status_bar(frame: &mut Frame, area: Rect, state: &State) {
         ConnectionState::AuthNeeded => p.yellow,
         ConnectionState::Connecting => p.text_muted,
     };
-    let mut left: Vec<Span> = vec![
-        Span::styled("● ", style(conn_color)),
-        Span::styled(state.connection.as_str(), style(p.text_soft)),
+    // Left segments carry a keep-rank: when the bar is crowded (e.g.
+    // the awaiting label on the right) whole segments drop instead of
+    // clipping mid-word into the right-hand hints.
+    let mut left: Vec<(u8, Span)> = vec![
+        (100, Span::styled("● ", style(conn_color))),
+        (
+            100,
+            Span::styled(state.connection.as_str(), style(p.text_soft)),
+        ),
     ];
     if !tiny {
-        left.push(Span::styled(
-            format!(" · {}", short_vm_id(&state.vm_id, 8)),
-            style(p.text_muted),
+        left.push((
+            10,
+            Span::styled(
+                format!(" · {}", short_vm_id(&state.vm_id, 8)),
+                style(p.text_muted),
+            ),
         ));
     }
     if !narrow && state.active_tool.is_empty() {
         if let Some(online) = state.device_online {
-            left.push(Span::styled(
-                format!(" · device {}", if online { "online" } else { "offline" }),
-                style(if online { p.green } else { p.red }),
+            left.push((
+                40,
+                Span::styled(
+                    format!(" · device {}", if online { "online" } else { "offline" }),
+                    style(if online { p.green } else { p.red }),
+                ),
             ));
         }
-        left.push(Span::styled(
-            format!(" · {}", workspace_count_label(state.workspace_count())),
-            style(p.text_faint),
+        left.push((
+            20,
+            Span::styled(
+                format!(" · {}", workspace_count_label(state.workspace_count())),
+                style(p.text_faint),
+            ),
         ));
     }
     if !tiny {
-        left.push(Span::styled(
-            format!(" · {} unread", state.unread),
-            style(if state.unread > 0 {
-                p.yellow
-            } else {
-                p.text_faint
-            }),
+        left.push((
+            30,
+            Span::styled(
+                format!(" · {} unread", state.unread),
+                style(if state.unread > 0 {
+                    p.yellow
+                } else {
+                    p.text_faint
+                }),
+            ),
         ));
     }
-    left.push(Span::styled(
-        format!(" · {}", state.approval_mode.as_str()),
-        style(p.text_muted),
+    left.push((
+        90,
+        Span::styled(
+            format!(" · {}", state.approval_mode.as_str()),
+            style(p.text_muted),
+        ),
     ));
     if !narrow {
-        left.push(Span::styled(
-            format!(" · {}", state.theme_mode.as_str()),
-            style(p.text_faint),
+        left.push((
+            5,
+            Span::styled(
+                format!(" · {}", state.theme_mode.as_str()),
+                style(p.text_faint),
+            ),
         ));
     }
     if !state.active_tool.is_empty() && !narrow {
-        left.push(Span::styled(
-            format!(" · tool: {}", state.active_tool),
-            style(p.link),
+        left.push((
+            50,
+            Span::styled(format!(" · tool: {}", state.active_tool), style(p.link)),
         ));
     }
     let mut right: Vec<Span> = Vec::new();
@@ -605,6 +629,23 @@ fn render_status_bar(frame: &mut Frame, area: Rect, state: &State) {
     right.extend(kbd(p, "F1", if tiny { "" } else { "help" }));
     let right_width =
         display_width(&right.iter().map(|s| s.content.as_ref()).collect::<String>()) as u16;
+    let left_avail = area.width.saturating_sub(right_width + 2) as usize;
+    while left.len() > 2
+        && left
+            .iter()
+            .map(|(_, s)| display_width(&s.content))
+            .sum::<usize>()
+            > left_avail
+    {
+        let drop = left
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (rank, _))| *rank)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        left.remove(drop);
+    }
+    let left: Vec<Span> = left.into_iter().map(|(_, span)| span).collect();
     frame.render_widget(
         Paragraph::new(Line::from(left)),
         Rect {

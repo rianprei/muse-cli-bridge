@@ -357,3 +357,53 @@ async fn device_approval_event_surfaces_and_ctrl_g_decides() {
     assert_eq!(decide["params"]["approval_id"], json!("a1"));
     assert_eq!(decide["params"]["decision"], json!("approve"));
 }
+
+#[tokio::test]
+async fn demo_transport_boots_sends_and_settles_approval() {
+    let app = App::with_transport(bridge_tui::demo_transport());
+    app.controller.boot().await;
+    for _ in 0..100 {
+        let state = app.state();
+        if state.sessions.data.as_ref().map(|d| d.len()) == Some(3)
+            && state.device_approvals.len() == 1
+        {
+            break;
+        }
+        app.controller.poll_bridge_events();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let state = app.state();
+    assert_eq!(state.phase, bridge_tui::BootPhase::Ready);
+    assert_eq!(state.sessions.data.unwrap().len(), 3);
+    assert_eq!(state.messages.len(), 4);
+    assert!(state.messages.iter().any(|m| m.card.is_some()));
+    assert_eq!(state.device_approvals[0].approval_id, "demo-approval-1");
+    // Send streams draft/message/idle back through the event queue.
+    app.controller.send("oi demo", &[]).await;
+    for _ in 0..100 {
+        app.controller.poll_bridge_events();
+        if !app.state().awaiting && app.state().pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let state = app.state();
+    assert!(!state.awaiting, "demo send never settled");
+    assert!(state
+        .messages
+        .iter()
+        .any(|m| m.text.contains("Recebi: **oi demo**")));
+    // The pending demo approval really settles by exact id.
+    assert!(
+        app.controller
+            .decide_device_approval("demo-approval-1", "approve")
+            .await
+    );
+    assert!(app.state().device_approvals.is_empty());
+}
+
+#[test]
+fn spawn_default_targets_bridge_subcommand() {
+    let config = BridgeSpawnConfig::default();
+    assert_eq!(config.args, vec!["bridge".to_string()]);
+}
