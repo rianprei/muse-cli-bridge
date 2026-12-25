@@ -1,0 +1,481 @@
+{
+ "code.read": {
+  "description": "Read a UTF-8 text file in the workspace with line numbers.",
+  "required": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "offset": {
+    "type": "integer",
+    "description": "1-based first line."
+   },
+   "limit": {
+    "type": "integer",
+    "description": "Lines to read (max 10000, byte-capped 240KB, next_offset)."
+   }
+  }
+ },
+ "code.write": {
+  "description": "Create or overwrite a text file in the workspace (requires approval).",
+  "required": {
+   "path": {
+    "type": "string"
+   },
+   "content": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "code.edit": {
+  "description": "Replace an exact, unique string in a workspace file (requires approval).",
+  "required": {
+   "path": {
+    "type": "string"
+   },
+   "old_string": {
+    "type": "string"
+   },
+   "new_string": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "replace_all": {
+    "type": "boolean"
+   }
+  }
+ },
+ "code.list": {
+  "description": "List or grep files under a workspace folder without a shell.",
+  "required": {},
+  "optional": {
+   "path": {
+    "type": "string"
+   },
+   "pattern": {
+    "type": "string",
+    "description": "Glob, e.g. src/**/*.py."
+   },
+   "grep": {
+    "type": "string",
+    "description": "Optional regular expression."
+   },
+   "ignore_case": {
+    "type": "boolean"
+   },
+   "limit": {
+    "type": "integer"
+   }
+  }
+ },
+ "code.delete": {
+  "description": "Delete one regular file in the workspace (requires approval).",
+  "required": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "code.rename": {
+  "description": "Rename or move a file between two workspace paths (requires approval).",
+  "required": {
+   "src": {
+    "type": "string"
+   },
+   "dst": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "code.mkdir": {
+  "description": "Create a directory, including parents, in the workspace (requires approval).",
+  "required": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "code.copy": {
+  "description": "Copy a file inside the workspace (requires approval).",
+  "required": {
+   "src": {
+    "type": "string"
+   },
+   "dst": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "code.search": {
+  "description": "Recursive, regex-based text search in the workspace (read-only).",
+  "required": {
+   "query": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "path": {
+    "type": "string"
+   },
+   "ignore_case": {
+    "type": "boolean"
+   },
+   "limit": {
+    "type": "integer",
+    "description": "Max 200 matches."
+   }
+  }
+ },
+ "file.info": {
+  "description": "Return mode, size and directory/file flags for a workspace path (read-only).",
+  "required": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "file.read_base64": {
+  "description": "Read a chunk of a workspace file as base64 (read-only). Use offset/length to page large files; returns sha256 of the chunk.",
+  "required": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "offset": {
+    "type": "integer",
+    "description": "Byte offset, default 0."
+   },
+   "length": {
+    "type": "integer",
+    "description": "Bytes to read, max 262144."
+   }
+  }
+ },
+ "file.write_base64": {
+  "description": "Write a base64 chunk to a workspace file (requires approval). offset=0 truncates/creates; offset>0 must equal current size (append). Returns size and sha256 of chunk.",
+  "required": {
+   "path": {
+    "type": "string"
+   },
+   "base64": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "offset": {
+    "type": "integer",
+    "description": "Byte offset, default 0."
+   }
+  }
+ },
+ "file.sha256": {
+  "description": "SHA-256 and size of a workspace file (read-only).",
+  "required": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "git.status": {
+  "description": "Run git status --short via list-form argv in the workspace (read-only).",
+  "required": {},
+  "optional": {
+   "path": {
+    "type": "string"
+   }
+  }
+ },
+ "git.diff": {
+  "description": "Run git diff --stat via list-form argv in the workspace (read-only).",
+  "required": {},
+  "optional": {
+   "path": {
+    "type": "string"
+   }
+  }
+ },
+ "system.run": {
+  "description": "Run an approved command in a shell inside the workspace. Strict read-only forms (pwd, ls, cat, git status, git diff --stat, rg) run without approval. Set background=true for a long-running process or pty=true for a terminal. Approval grants full shell privileges inside the chosen cwd (an allowlisted directory, not a chroot).",
+  "required": {
+   "command": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "cwd": {
+    "type": "string"
+   },
+   "timeout_ms": {
+    "type": "integer",
+    "description": "Max 120000 without approval."
+   },
+   "timeout_s": {
+    "type": "number",
+    "description": "Max 120 without approval, 600 with."
+   },
+   "background": {
+    "type": "boolean"
+   },
+   "pty": {
+    "type": "boolean"
+   }
+  }
+ },
+ "shell.output": {
+  "description": "Read new output from a background shell.",
+  "required": {
+   "shell_id": {
+    "type": "string",
+    "description": "e.g. bg1"
+   }
+  },
+  "optional": {
+   "since": {
+    "type": "integer"
+   },
+   "wait_s": {
+    "type": "integer",
+    "description": "Max 30."
+   }
+  }
+ },
+ "shell.kill": {
+  "description": "Stop a background shell.",
+  "required": {
+   "shell_id": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "shell.list": {
+  "description": "List background shells and their status.",
+  "required": {},
+  "optional": {}
+ },
+ "shell.pause": {
+  "description": "Pause a background shell (SIGSTOP; requires approval).",
+  "required": {
+   "shell_id": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "shell.resume": {
+  "description": "Resume a paused background shell (SIGCONT; requires approval).",
+  "required": {
+   "shell_id": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "bridge.health": {
+  "description": "Bridge health snapshot (read-only): version, approval mode, roots count, shells, uptime, limits. No secrets.",
+  "required": {},
+  "optional": {}
+ },
+ "system.info": {
+  "description": "Host snapshot (read-only): OS, kernel, arch, CPU count, load, memory, disk of workspace, uptime. No env/secrets.",
+  "required": {},
+  "optional": {}
+ },
+ "git.log": {
+  "description": "git log --oneline -n via list-form argv (read-only).",
+  "required": {},
+  "optional": {
+   "path": {
+    "type": "string"
+   },
+   "limit": {
+    "type": "integer",
+    "description": "Max 100."
+   }
+  }
+ },
+ "git.branch": {
+  "description": "Current git branch + short HEAD (read-only).",
+  "required": {},
+  "optional": {
+   "path": {
+    "type": "string"
+   }
+  }
+ },
+ "shell.write": {
+  "description": "Write text to a background shell stdin (requires approval). Enables interactive prompts in bg shells.",
+  "required": {
+   "shell_id": {
+    "type": "string"
+   },
+   "text": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "eof": {
+    "type": "boolean"
+   }
+  }
+ },
+ "device.batch": {
+  "description": "Run up to 20 read-only commands in one invoke (code.read/list/search, file.info/sha256, git.*, bridge.health, system.info, shell.list/output, activity.list). Mutating commands are refused per-item.",
+  "required": {
+   "calls": {
+    "type": "array"
+   }
+  },
+  "optional": {}
+ },
+ "process.list": {
+  "description": "List processes (read-only): pid, ppid, cpu, mem, comm; optional filter/limit.",
+  "required": {},
+  "optional": {
+   "filter": {
+    "type": "string"
+   },
+   "limit": {
+    "type": "integer",
+    "description": "Max 200."
+   }
+  }
+ },
+ "process.kill": {
+  "description": "Kill one process by pid, TERM default or KILL (requires approval; refuses pid<=1 and bridge itself).",
+  "required": {
+   "pid": {
+    "type": "integer"
+   }
+  },
+  "optional": {
+   "signal": {
+    "type": "string",
+    "description": "TERM/KILL/INT/HUP."
+   }
+  }
+ },
+ "file.search": {
+  "description": "Structured ripgrep search in workspace (read-only): path, line, text.",
+  "required": {
+   "query": {
+    "type": "string"
+   }
+  },
+  "optional": {
+   "path": {
+    "type": "string"
+   },
+   "ignore_case": {
+    "type": "boolean"
+   },
+   "limit": {
+    "type": "integer",
+    "description": "Max 500."
+   }
+  }
+ },
+ "net.check": {
+  "description": "TCP connect check host:port, short timeout (read-only).",
+  "required": {
+   "host": {
+    "type": "string"
+   },
+   "port": {
+    "type": "integer"
+   }
+  },
+  "optional": {
+   "timeout_s": {
+    "type": "number",
+    "description": "Max 5."
+   }
+  }
+ },
+ "pkg.info": {
+  "description": "Installed package info via dpkg-query/pacman/rpm (read-only) + binary path.",
+  "required": {
+   "name": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ },
+ "device.batch_write": {
+  "description": "Up to 20 explicitly listed file mutations in one invoke under one approval (code.write/edit/delete/rename/mkdir/copy, file.write_base64).",
+  "required": {
+   "calls": {
+    "type": "array"
+   }
+  },
+  "optional": {}
+ },
+ "screen.capture": {
+  "description": "Silent screenshot via spectacle/grim to a workspace PNG (requires approval). Returns path+bytes.",
+  "required": {},
+  "optional": {
+   "path": {
+    "type": "string"
+   }
+  }
+ },
+ "activity.list": {
+  "description": "Activity timeline per task id plus autonomy config (read-only).",
+  "required": {},
+  "optional": {
+   "task_id": {
+    "type": "string"
+   },
+   "limit": {
+    "type": "integer"
+   }
+  }
+ },
+ "activity.pause": {
+  "description": "Pause local/scheduled work: mutating invokes are refused until resume.",
+  "required": {},
+  "optional": {}
+ },
+ "activity.resume": {
+  "description": "Resume paused local work (requires approval).",
+  "required": {},
+  "optional": {}
+ },
+ "activity.config": {
+  "description": "Get or set autonomy config: proactive_read_only, local_opt_in, approval_instructions (set requires approval).",
+  "required": {},
+  "optional": {
+   "proactive_read_only": {
+    "type": "boolean"
+   },
+   "local_opt_in": {
+    "type": "boolean"
+   },
+   "approval_instructions": {
+    "type": "string"
+   }
+  }
+ },
+ "activity.correct": {
+  "description": "Attach a correction to a task id on its timeline (requires approval).",
+  "required": {
+   "task_id": {
+    "type": "string"
+   },
+   "text": {
+    "type": "string"
+   }
+  },
+  "optional": {}
+ }
+}

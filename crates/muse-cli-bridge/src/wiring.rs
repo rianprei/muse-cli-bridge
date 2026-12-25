@@ -1,38 +1,23 @@
-//! Sibling-crate wiring: bridge-protocol router/engines behind HTTP/MCP,
-//! the JSON-lines TUI bridge loop, and local device state helpers.
-//!
-//! Still explicit TODO (never false success): the device gateway link
-//! (daemon/refresh/enroll) — framing and the 39 commands exist in
-//! bridge-device, but the live websocket registration is not proven in
-//! Rust yet, and the running Python daemon must not be disturbed.
+//! Sibling-crate wiring: bridge-protocol router/engines behind HTTP/MCP
+//! and the JSON-lines TUI bridge loop. Device daemon/refresh/enroll
+//! live in bridge-device (host/auth/link) and are wired in main.rs.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bridge_core::config::{
-    approval_inbox_path, automations_path, config_dir, event_log_path, read_private_json,
-    write_private_json,
-};
+use bridge_core::config::{approval_inbox_path, automations_path, event_log_path};
 use bridge_core::models::{
-    ChatRequest as CoreChatRequest, ChunkKind as CoreChunkKind, ChunkStream as CoreChunkStream,
-    HealthStatus as CoreHealthStatus,
+    ChatRequest as CoreChatRequest, ChunkKind as CoreChunkKind, HealthStatus as CoreHealthStatus,
 };
-use bridge_core::{discover_credentials, Engine, EventLog as CoreEventLog, Health, Workflow};
+use bridge_core::{discover_credentials, EventLog as CoreEventLog, Workflow};
 use bridge_protocol::{default_router, OfficialEngine, Router, TuiBridge};
 use bridge_server::{
     AutomationStore, ChatEngine, ChatRequest, Chunk, ChunkKind, ChunkStream, CredentialStatus,
     EngineError, Health as ServerHealth, HealthStatus as ServerHealthStatus, Hooks, MuseBackend,
 };
 use futures::StreamExt;
-use serde_json::{json, Value};
-
-/// Explicit not-wired-yet failure: fixed text, exit 1, never fake success.
-pub fn todo_error(crate_name: &str, what: &str) -> i32 {
-    eprintln!("error: TODO({crate_name}): {what} is not wired yet in the Rust rewrite");
-    1
-}
+use serde_json::json;
 
 pub fn router() -> Arc<Router> {
     default_router()
@@ -127,30 +112,6 @@ pub fn automation_store() -> AutomationStore {
     AutomationStore::new(automations_path())
 }
 
-/// Placeholder core Engine for the approval inbox (Python
-/// `_ApprovalOnlyEngine`): approvals need a Workflow, not a chat engine.
-pub struct OfflineEngine;
-
-#[async_trait]
-impl Engine for OfflineEngine {
-    fn name(&self) -> &str {
-        "offline"
-    }
-    async fn health(&self) -> Health {
-        Health::ok()
-    }
-    fn chat(&self, _req: CoreChatRequest) -> CoreChunkStream {
-        Box::pin(futures::stream::empty())
-    }
-}
-
-pub fn device_workflow() -> Workflow<OfflineEngine> {
-    let workdir: PathBuf = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Workflow::new(Arc::new(OfflineEngine), CoreEventLog::new(event_log_path()))
-        .with_workdir(Some(workdir))
-        .with_approval_path(Some(approval_inbox_path()))
-}
-
 /// JSON-lines bridge loop for the Rust TUI (`muse-cli-bridge bridge`).
 /// One frame in, one frame out; exits on `shutdown` or stdin EOF.
 pub fn run_bridge_stdio() -> i32 {
@@ -180,80 +141,6 @@ pub fn run_bridge_stdio() -> i32 {
         }
     }
     0
-}
-
-// -- local device state (metadata only, never secret values) ----------------
-
-pub fn device_state_path() -> PathBuf {
-    config_dir().join("device.json")
-}
-
-/// Read-only local status: approval mode is added by the caller; here only
-/// presence/mode metadata of device.json and the autostart unit.
-pub fn device_status_local() -> Value {
-    let state = device_state_path();
-    let registered = read_private_json(&state, 1_000_000)
-        .map(|v| {
-            v.get("registered")
-                .and_then(|r| r.as_bool())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    json!({
-        "state_present": state.exists(),
-        "registered": registered,
-        "autostart_installed": autostart_unit_path().exists(),
-        "daemon": "rust gateway link not live-proven; python daemon untouched",
-    })
-}
-
-/// Legacy local-only registration: merge `registered: true` into the 0600
-/// device.json, preserving any existing sections (auth checkpoint etc.).
-pub fn device_register_local() -> Result<Value, String> {
-    let path = device_state_path();
-    let mut state = read_private_json(&path, 1_000_000).unwrap_or_else(|| json!({}));
-    if !state.is_object() {
-        state = json!({});
-    }
-    state["registered"] = json!(true);
-    write_private_json(&path, &state).map_err(|_| "device_state_write_failed".to_string())?;
-    Ok(json!({"registered": true, "local_only": true}))
-}
-
-pub fn autostart_unit_path() -> PathBuf {
-    dirs_home().join(".config/systemd/user/muse-cli-bridge-device.service")
-}
-
-fn dirs_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub fn autostart_install(workspaces: &[PathBuf]) -> Result<Value, String> {
-    let binary = std::env::current_exe().map_err(|_| "binary_not_found".to_string())?;
-    let unit = bridge_device::framing::autostart_unit(&binary, workspaces);
-    let path = autostart_unit_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| "autostart_write_failed".to_string())?;
-    }
-    std::fs::write(&path, unit).map_err(|_| "autostart_write_failed".to_string())?;
-    Ok(json!({
-        "installed": true,
-        "unit": path.to_string_lossy(),
-        "next": "systemctl --user daemon-reload && systemctl --user enable --now muse-cli-bridge-device",
-    }))
-}
-
-pub fn autostart_remove() -> Result<Value, String> {
-    let path = autostart_unit_path();
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(json!({"removed": true})),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(json!({"removed": false, "installed": false}))
-        }
-        Err(_) => Err("autostart_remove_failed".into()),
-    }
 }
 
 fn collect_chunks(req: CoreChatRequest) -> Vec<bridge_core::Chunk> {

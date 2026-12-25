@@ -46,7 +46,7 @@ impl DeviceTools {
             "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             "load": load, "memory_total_bytes": kb("MemTotal:"),
             "memory_available_bytes": kb("MemAvailable:"), "uptime_s": uptime,
-            "workspace": self.roots[0].display().to_string()})
+            "workspace": self.primary_root().display().to_string()})
     }
 
     pub(crate) fn process_list(&self, p: &Map<String, Value>) -> Value {
@@ -166,7 +166,7 @@ impl DeviceTools {
                 let mut argv = vec![tool];
                 argv.extend(args);
                 let v = self
-                    .run_argv(&argv, &self.roots[0], Duration::from_secs(15))
+                    .run_argv(&argv, &self.primary_root(), Duration::from_secs(15))
                     .await?;
                 return Ok(json!({"name": name, "installed": v["ok"],
                     "detail": v["stdout"].as_str().unwrap_or("").trim(),
@@ -190,11 +190,13 @@ impl DeviceTools {
         ] {
             if which(argv[0]).is_some() {
                 let v = self
-                    .run_argv(&argv, &self.roots[0], Duration::from_secs(30))
+                    .run_argv(&argv, &self.primary_root(), Duration::from_secs(30))
                     .await?;
                 if v["ok"].as_bool().unwrap_or(false) {
                     let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    return Ok(json!({"path": rel_display(&self.roots, &path), "bytes": bytes}));
+                    return Ok(
+                        json!({"path": rel_display(&self.roots_snapshot(), &path), "bytes": bytes}),
+                    );
                 }
             }
         }

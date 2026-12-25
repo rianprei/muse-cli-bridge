@@ -2,20 +2,28 @@
 //! approval, path-safety, cap and audit rules as the Python daemon.
 //! No argument or result value is ever logged.
 
+pub mod auth;
 mod files;
 pub mod framing;
+pub mod host;
+pub mod link;
 mod shells;
 mod system;
 
-pub use framing::{autostart_unit, dedupe_key, DeviceLock, Frame, FrameDecoder};
+pub use auth::{normalize_otp, valid_node_id, AuthError, DeviceAuth, VmCredentials};
+pub use framing::{
+    autostart_unit, dedupe_key, safe_error_code, DedupeJournal, DeviceLock, Frame, FrameDecoder,
+    ServiceFrame,
+};
+pub use link::{DeviceLink, LinkConfig, LinkError, LinkTransport, WsTransport};
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use bridge_core::{redact_text, ActivityStore, ApprovalMode};
@@ -77,8 +85,16 @@ pub const COMMAND_NAMES: [&str; 39] = [
 pub fn command_names() -> &'static [&'static str] {
     &COMMAND_NAMES
 }
+pub fn is_mutating(name: &str) -> bool {
+    MUTATING.contains(&name)
+}
+/// commands_v2 advertised in link.register (device/tools.py
+/// DEFAULT_COMMANDS, extracted verbatim; same 39 names).
+pub fn commands_v2() -> Value {
+    serde_json::from_str(include_str!("commands_v2.json")).unwrap_or_else(|_| json!({}))
+}
 
-pub(crate) const MUTATING: [&str; 17] = [
+pub const MUTATING: [&str; 17] = [
     "code.write",
     "code.edit",
     "code.delete",
@@ -138,7 +154,22 @@ pub(crate) fn err<T>(code: &'static str) -> TResult<T> {
     Err(ToolError(code))
 }
 
-pub type Approver = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Async approval channel: (command, redacted detail, request fingerprint,
+/// auto_grant) -> granted. `auto_grant` is the trusted-mode file-tool path:
+/// the channel records the request and decides it locally, fingerprint-bound.
+pub type Approver = Arc<
+    dyn Fn(
+            String,
+            String,
+            String,
+            bool,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+/// Config reload hook (config-backed daemon): fresh (roots, mode) or None
+/// to keep the current values when config is transiently invalid.
+pub type ReloadHook = Arc<dyn Fn() -> Option<(Vec<PathBuf>, ApprovalMode)> + Send + Sync>;
 
 pub(crate) struct ShellState {
     pub id: String,
@@ -156,9 +187,11 @@ pub(crate) struct ShellState {
 type ReadCache = HashMap<PathBuf, (i64, u64, Vec<u8>)>;
 
 pub struct DeviceTools {
-    pub(crate) roots: Vec<PathBuf>,
-    pub(crate) approval_mode: ApprovalMode,
+    pub(crate) roots: RwLock<Vec<PathBuf>>,
+    pub(crate) approval_mode: AtomicU8,
     pub(crate) approver: Option<Approver>,
+    pub(crate) reload: Option<ReloadHook>,
+    pub(crate) extra_protected: Vec<PathBuf>,
     pub(crate) activity: ActivityStore,
     pub(crate) shells: Mutex<HashMap<String, ShellState>>,
     pub(crate) next_shell: AtomicU64,
@@ -167,6 +200,21 @@ pub struct DeviceTools {
     pub(crate) cache: Mutex<ReadCache>,
     pub(crate) cache_hits: AtomicU64,
     pub(crate) cache_misses: AtomicU64,
+}
+
+fn mode_byte(mode: ApprovalMode) -> u8 {
+    match mode {
+        ApprovalMode::OnRequest => 0,
+        ApprovalMode::Trusted => 1,
+        ApprovalMode::Auto => 2,
+    }
+}
+fn byte_mode(byte: u8) -> ApprovalMode {
+    match byte {
+        1 => ApprovalMode::Trusted,
+        2 => ApprovalMode::Auto,
+        _ => ApprovalMode::OnRequest,
+    }
 }
 
 impl DeviceTools {
@@ -188,9 +236,11 @@ impl DeviceTools {
             roots
         };
         Self {
-            roots,
-            approval_mode,
+            roots: RwLock::new(roots),
+            approval_mode: AtomicU8::new(mode_byte(approval_mode)),
             approver: None,
+            reload: None,
+            extra_protected: Vec::new(),
             activity,
             shells: Mutex::new(HashMap::new()),
             next_shell: AtomicU64::new(1),
@@ -204,11 +254,37 @@ impl DeviceTools {
     pub fn set_approver(&mut self, approver: Approver) {
         self.approver = Some(approver);
     }
-    pub fn roots(&self) -> &[PathBuf] {
-        &self.roots
+    pub fn set_reload(&mut self, reload: ReloadHook) {
+        self.reload = Some(reload);
+    }
+    pub fn set_extra_protected(&mut self, paths: Vec<PathBuf>) {
+        self.extra_protected = paths;
+    }
+    pub fn roots_snapshot(&self) -> Vec<PathBuf> {
+        self.roots.read().unwrap().clone()
+    }
+    pub fn primary_root(&self) -> PathBuf {
+        self.roots.read().unwrap()[0].clone()
     }
     pub fn approval_mode(&self) -> ApprovalMode {
-        self.approval_mode
+        byte_mode(self.approval_mode.load(Ordering::SeqCst))
+    }
+    /// Pick up config-backed roots/mode edits before a call (Python
+    /// reload_roots); invalid config keeps the last known values.
+    pub(crate) fn reload_config(&self) {
+        if let Some(hook) = &self.reload {
+            if let Some((roots, mode)) = hook() {
+                let roots: Vec<PathBuf> = roots
+                    .into_iter()
+                    .filter_map(|r| r.canonicalize().ok())
+                    .filter(|r| r.is_dir() && r.parent().is_some())
+                    .collect();
+                if !roots.is_empty() {
+                    *self.roots.write().unwrap() = roots;
+                }
+                self.approval_mode.store(mode_byte(mode), Ordering::SeqCst);
+            }
+        }
     }
 
     pub(crate) fn protected_paths() -> Vec<PathBuf> {
@@ -238,7 +314,7 @@ impl DeviceTools {
         let candidate = if expanded.is_absolute() {
             expanded
         } else {
-            self.roots[0].join(expanded)
+            self.primary_root().join(expanded)
         };
         let mut existing = candidate;
         let mut suffix: Vec<std::ffi::OsString> = Vec::new();
@@ -273,7 +349,11 @@ impl DeviceTools {
                 c => norm.push(c.as_os_str()),
             }
         }
-        if self.roots.iter().any(|r| norm == *r || norm.starts_with(r)) {
+        if self
+            .roots_snapshot()
+            .iter()
+            .any(|r| norm == *r || norm.starts_with(r))
+        {
             Ok(norm)
         } else {
             err("path_outside_workspace")
@@ -286,7 +366,7 @@ impl DeviceTools {
         let named = if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
-            self.roots[0].join(raw)
+            self.primary_root().join(raw)
         };
         if let Ok(md) = fs::symlink_metadata(&named) {
             if md.file_type().is_symlink() {
@@ -294,7 +374,14 @@ impl DeviceTools {
             }
         }
         let path = self.resolve(raw)?;
-        if Self::protected_paths().contains(&path) {
+        let extra_hit = self.extra_protected.iter().any(|protected| {
+            let canon = protected
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .map(|parent| parent.join(protected.file_name().unwrap_or_default()));
+            canon.as_ref() == Some(&path) || protected == &path
+        });
+        if Self::protected_paths().contains(&path) || extra_hit {
             return err("protected_config");
         }
         if let Ok(md) = fs::symlink_metadata(&path) {
@@ -305,7 +392,81 @@ impl DeviceTools {
         Ok(path)
     }
 
-    fn approval_verdict(&self, name: &str, params: &Map<String, Value>) -> Option<&'static str> {
+    /// Human-inspectable approval detail, secrets redacted (Python
+    /// _approval_detail). system.run shows the resolved cwd.
+    fn approval_detail(&self, name: &str, params: &Map<String, Value>) -> String {
+        let text = |key: &str, cap: usize| -> String {
+            params
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .chars()
+                .take(cap)
+                .collect()
+        };
+        let detail = match name {
+            "system.run" => {
+                let cwd = params
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(|raw| {
+                        self.resolve(raw)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| "<invalid>".to_string())
+                    })
+                    .unwrap_or_else(|| self.primary_root().display().to_string());
+                format!("shell command in {cwd}: {}", text("command", 2000))
+            }
+            "code.write" => format!(
+                "write {} ({} bytes)",
+                text("path", 500),
+                params
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+            ),
+            "code.edit" => format!(
+                "edit {} (old {} chars -> new {} chars)",
+                text("path", 500),
+                params
+                    .get("old_string")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.chars().count())
+                    .unwrap_or(0),
+                params
+                    .get("new_string")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.chars().count())
+                    .unwrap_or(0)
+            ),
+            "code.delete" => format!("delete {}", text("path", 500)),
+            "code.mkdir" => format!("mkdir {}", text("path", 500)),
+            "code.rename" => format!("rename {} -> {}", text("src", 250), text("dst", 250)),
+            "code.copy" => format!("copy {} -> {}", text("src", 250), text("dst", 250)),
+            _ => {
+                let mut keys: Vec<&String> = params.keys().collect();
+                keys.sort();
+                format!(
+                    "{name}: {}",
+                    keys.iter()
+                        .map(|k| k.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+                .chars()
+                .take(1000)
+                .collect::<String>()
+            }
+        };
+        redact_text(&detail)
+    }
+
+    async fn approval_verdict(
+        &self,
+        name: &str,
+        params: &Map<String, Value>,
+    ) -> Option<&'static str> {
         if !MUTATING.contains(&name) {
             return None;
         }
@@ -323,66 +484,133 @@ impl DeviceTools {
                 }
             }
         }
-        match self.approval_mode {
-            ApprovalMode::Auto => None,
-            ApprovalMode::Trusted if TRUSTED_FILE_TOOLS.contains(&name) => None,
-            _ => match &self.approver {
-                Some(ask) => {
-                    let detail = redact_text(&format!(
-                        "{name}: {}",
-                        params.keys().cloned().collect::<Vec<_>>().join(",")
-                    ));
-                    if ask(name, &detail) {
-                        None
-                    } else {
-                        Some("approval_denied")
+        // Local-only config is never a remote invoke target, in any mode.
+        for key in ["path", "src", "dst", "cwd"] {
+            if let Some(raw) = params.get(key).and_then(|v| v.as_str()) {
+                if let Ok(resolved) = self.resolve(raw) {
+                    if Self::protected_paths().contains(&resolved)
+                        || self.extra_protected.contains(&resolved)
+                    {
+                        return Some("protected_config");
                     }
                 }
-                None => Some("approval_required"),
-            },
+            }
+        }
+        let auto_grant = match self.approval_mode() {
+            ApprovalMode::Auto => return None,
+            ApprovalMode::Trusted if TRUSTED_FILE_TOOLS.contains(&name) => true,
+            _ => false,
+        };
+        match &self.approver {
+            Some(ask) => {
+                use sha2::{Digest, Sha256};
+                let canonical = serde_json::to_string(&json!([name, params])).unwrap_or_default();
+                let fingerprint = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+                let detail = self.approval_detail(name, params);
+                if ask(name.to_string(), detail, fingerprint, auto_grant).await {
+                    None
+                } else if auto_grant {
+                    Some("approval_required")
+                } else {
+                    Some("approval_denied")
+                }
+            }
+            None if auto_grant => None,
+            None => Some("approval_required"),
         }
     }
 
     pub async fn dispatch(&self, name: &str, params: Value) -> Value {
-        let params = match params {
+        self.dispatch_with_id("", name, params).await
+    }
+    pub async fn dispatch_with_id(&self, invoke_id: &str, name: &str, params: Value) -> Value {
+        self.reload_config();
+        let mut params = match params {
             Value::Object(m) => m,
             _ => Map::new(),
         };
         if !COMMAND_NAMES.contains(&name) {
             return json!({"ok": false, "error": "unknown_command"});
         }
-        if params.keys().any(|k| {
-            [
-                "approval_id",
-                "approval_fingerprint",
-                "_approval",
-                "_approval_id",
-            ]
-            .contains(&k.as_str())
-        }) {
-            return json!({"ok": false, "error": "invalid_params"});
+        // A remote invoke may not name an approval id/fingerprint: strip
+        // them (Python dispatch), the only trusted id is created locally.
+        for key in [
+            "approval_id",
+            "approval_fingerprint",
+            "_approval",
+            "_approval_id",
+        ] {
+            params.remove(key);
+        }
+        let proactive = params
+            .remove("proactive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let cfg = self.activity.config();
+        let control = matches!(
+            name,
+            "activity.list"
+                | "activity.pause"
+                | "activity.resume"
+                | "activity.config"
+                | "activity.correct"
+                | "shell.list"
+                | "shell.output"
+                | "shell.pause"
+                | "bridge.health"
+                | "system.info"
+                | "device.batch"
+        );
+        if !cfg.local_opt_in && !control {
+            return json!({"ok": false, "error": "local_opt_in_required"});
+        }
+        if cfg.paused && !control {
+            return json!({"ok": false, "error": "paused"});
+        }
+        if proactive
+            && cfg.proactive_read_only
+            && MUTATING.contains(&name)
+            && !(name == "system.run"
+                && params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|cmd| self.safe_command(cmd, &params).is_some()))
+        {
+            return json!({"ok": false, "error": "proactive_read_only"});
         }
         if self.paused.load(Ordering::SeqCst)
             && MUTATING.contains(&name)
             && name != "activity.resume"
         {
-            self.activity.record("", "invoke", name, "paused", "");
+            self.activity
+                .record(invoke_id, "invoke", name, "paused", "");
             return json!({"ok": false, "error": "paused"});
         }
-        if let Some(code) = self.approval_verdict(name, &params) {
-            self.activity.record("", "invoke", name, code, "");
+        if let Some(code) = self.approval_verdict(name, &params).await {
+            self.activity.record(invoke_id, "invoke", name, code, "");
             return json!({"ok": false, "error": code});
         }
         match self.handle(name, &params).await {
             Ok(payload) => {
-                self.activity.record("", "invoke", name, "ok", "");
+                self.activity.record(invoke_id, "invoke", name, "ok", "");
                 json!({"ok": true, "payload": payload})
             }
             Err(e) => {
-                self.activity.record("", "invoke", name, e.0, "");
+                self.activity.record(invoke_id, "invoke", name, e.0, "");
                 json!({"ok": false, "error": e.0})
             }
         }
+    }
+
+    /// Kill background shells on daemon shutdown (Python tools.close()).
+    pub fn close_shells(&self) {
+        let mut shells = self.shells.lock().unwrap();
+        for shell in shells.values_mut() {
+            if let Some(child) = shell.child.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+        shells.clear();
     }
 
     pub(crate) async fn handle(&self, name: &str, p: &Map<String, Value>) -> TResult<Value> {
@@ -437,8 +665,8 @@ impl DeviceTools {
     }
 
     pub(crate) fn health(&self) -> Value {
-        json!({"ok": true, "version": VERSION, "approval_mode": self.approval_mode.as_str(),
-            "commands": COMMAND_NAMES.len(), "roots": self.roots.len(),
+        json!({"ok": true, "version": VERSION, "approval_mode": self.approval_mode().as_str(),
+            "commands": COMMAND_NAMES.len(), "roots": self.roots_snapshot().len(),
             "shells_running": self.shells.lock().unwrap().values().filter(|s| s.exit_code.is_none()).count(),
             "uptime_s": self.started.elapsed().as_secs(), "pty": "supported",
             "cache": {"hits": self.cache_hits.load(Ordering::SeqCst),

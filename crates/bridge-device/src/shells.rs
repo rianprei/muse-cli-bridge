@@ -50,7 +50,7 @@ impl DeviceTools {
     fn run_cwd(&self, p: &Map<String, Value>) -> TResult<PathBuf> {
         match opt_str(p, "cwd") {
             Some(r) => self.resolve(r),
-            None => Ok(self.roots[0].clone()),
+            None => Ok(self.primary_root()),
         }
     }
 

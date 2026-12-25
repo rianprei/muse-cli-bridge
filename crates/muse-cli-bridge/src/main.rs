@@ -5,10 +5,10 @@
 //! tool list/call, hook list, automation list/add/run, device
 //! status/refresh/mode/enroll/approvals/approve/daemon/autostart/register.
 //!
-//! Doctor, route, trace, device mode and device approvals/approve run for
-//! real on bridge-core. Serve/tool/hook/automation wire to bridge-server.
-//! Commands whose sibling crate has not landed yet (bridge-protocol
-//! engines, bridge-device link/auth, bridge-tui) return an explicit TODO
+//! Doctor, route, trace and the full device surface (daemon link,
+//! refresh, enroll, approvals, autostart, register) run for real.
+//! Serve/tool/hook/automation wire to bridge-server. Commands whose
+//! sibling crate has not landed yet return an explicit TODO
 //! error from `wiring::todo_error` — never a false success. No path prints
 //! an upstream exception string: errors become fixed messages keyed by
 //! status code or validated fixed codes.
@@ -22,9 +22,7 @@ use std::path::PathBuf;
 use bridge_core::models::{ChatRequest, EngineKind};
 #[cfg(test)]
 use bridge_core::models::{Chunk, ChunkKind};
-use bridge_core::{
-    doctor_report_with, load_approval_mode, save_approval_mode, Health, RouteDecision,
-};
+use bridge_core::{doctor_report_with, Health, RouteDecision};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
 
@@ -204,11 +202,23 @@ enum DeviceCommand {
     Status {
         #[arg(long)]
         json: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
     },
     /// Renew an expired device token (fixed, secret-free output)
     Refresh {
         #[arg(long)]
         json: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
     },
     /// Read or set approval posture: on-request | trusted | auto
     ///
@@ -221,6 +231,12 @@ enum DeviceCommand {
         mode: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
     },
     /// Enrol with Muse: --contact sends a code; bare reads it without echo
     Enroll {
@@ -229,11 +245,23 @@ enum DeviceCommand {
         contact: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
     },
     /// List pending device approvals with full details
     Approvals {
         #[arg(long)]
         json: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
     },
     /// Grant or deny a pending device approval
     Approve {
@@ -246,6 +274,12 @@ enum DeviceCommand {
         no: bool,
         #[arg(long)]
         json: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
     },
     /// Serve Muse link.invoke calls on this PC
     Daemon {
@@ -255,6 +289,23 @@ enum DeviceCommand {
         /// Exit after the link drops
         #[arg(long)]
         once: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
+        /// Register this node id instead of the enrolled one (separate
+        /// live-test node; must be homelink-*)
+        #[arg(long = "node-id")]
+        node_id: Option<String>,
+        /// Display name advertised in link.register
+        #[arg(long = "display-name")]
+        display_name: Option<String>,
+        /// Never refresh tokens (isolated copy of a live state: refresh
+        /// would rotate the single-use token the real daemon owns)
+        #[arg(long = "no-refresh")]
+        no_refresh: bool,
     },
     /// Install/status/remove the headless daemon user unit
     Autostart {
@@ -268,6 +319,12 @@ enum DeviceCommand {
         yes: bool,
         #[arg(long)]
         json: bool,
+        /// Isolated config dir (state/lock/dedupe/approvals) for tests
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
+        /// Isolated device.json state file
+        #[arg(long)]
+        state: Option<String>,
     },
 }
 
@@ -277,6 +334,11 @@ enum AutostartCommand {
     Install {
         #[arg(long)]
         json: bool,
+        /// Allowlisted root pinned in the unit, repeatable
+        #[arg(long = "workspace")]
+        workspaces: Vec<String>,
+        #[arg(long = "config-dir")]
+        config_dir: Option<String>,
     },
     /// Report installed/enabled without secrets
     Status {
@@ -630,12 +692,89 @@ fn cmd_automation(command: AutomationCommand) -> i32 {
     }
 }
 
+fn device_paths(
+    config_dir: &Option<String>,
+    state: &Option<String>,
+) -> bridge_device::host::DevicePaths {
+    bridge_device::host::DevicePaths::resolve(
+        config_dir.as_deref().map(std::path::Path::new),
+        state.as_deref().map(std::path::Path::new),
+    )
+}
+
+/// Read a verification code without echo (termios), never via argv/log.
+fn read_otp_no_echo() -> Option<String> {
+    use std::io::IsTerminal;
+    eprint!("verification code: ");
+    let _ = std::io::stderr().flush();
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        // tcgetattr/tcsetattr via libc symbols; restore on every path.
+        #[repr(C)]
+        struct Termios {
+            c_iflag: u32,
+            c_oflag: u32,
+            c_cflag: u32,
+            c_lflag: u32,
+            c_line: u8,
+            c_cc: [u8; 32],
+            c_ispeed: u32,
+            c_ospeed: u32,
+        }
+        extern "C" {
+            fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
+            fn tcsetattr(fd: i32, action: i32, termios: *const Termios) -> i32;
+        }
+        unsafe {
+            let mut original = Termios {
+                c_iflag: 0,
+                c_oflag: 0,
+                c_cflag: 0,
+                c_lflag: 0,
+                c_line: 0,
+                c_cc: [0; 32],
+                c_ispeed: 0,
+                c_ospeed: 0,
+            };
+            if tcgetattr(0, &mut original) == 0 {
+                let mut quiet = Termios {
+                    c_iflag: original.c_iflag,
+                    c_oflag: original.c_oflag,
+                    c_cflag: original.c_cflag,
+                    c_lflag: original.c_lflag & !0o10, // ECHO
+                    c_line: original.c_line,
+                    c_cc: original.c_cc,
+                    c_ispeed: original.c_ispeed,
+                    c_ospeed: original.c_ospeed,
+                };
+                tcsetattr(0, 0, &mut quiet);
+                let mut line = String::new();
+                let read = stdin.lock().read_line(&mut line);
+                tcsetattr(0, 0, &original);
+                eprintln!();
+                return read.ok().map(|_| line);
+            }
+        }
+    }
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line).ok().map(|_| line)
+}
+
 fn cmd_device(command: DeviceCommand) -> i32 {
+    use bridge_device::host;
     match command {
-        DeviceCommand::Mode { mode, json } => {
+        DeviceCommand::Mode {
+            mode,
+            json,
+            config_dir,
+            state,
+        } => {
+            let paths = device_paths(&config_dir, &state);
             let result = match mode {
-                None => Ok(load_approval_mode()),
-                Some(requested) => save_approval_mode(&requested),
+                None => Ok(bridge_core::load_approval_mode_from(&paths.approval_mode)),
+                Some(requested) => {
+                    bridge_core::save_approval_mode_to(&paths.approval_mode, &requested)
+                }
             };
             match result {
                 Ok(mode) => {
@@ -648,8 +787,13 @@ fn cmd_device(command: DeviceCommand) -> i32 {
                 }
             }
         }
-        DeviceCommand::Approvals { json } => {
-            let pending = wiring::device_workflow().pending_approvals();
+        DeviceCommand::Approvals {
+            json,
+            config_dir,
+            state,
+        } => {
+            let paths = device_paths(&config_dir, &state);
+            let pending = host::approval_workflow(&paths).pending_approvals();
             if json {
                 println!("{}", json_line(&Value::Array(pending)));
             } else if pending.is_empty() {
@@ -671,81 +815,201 @@ fn cmd_device(command: DeviceCommand) -> i32 {
             yes,
             no,
             json,
-        } => cmd_device_approve(&approval_id, yes, no, json),
-        DeviceCommand::Daemon { workspaces, once } => {
-            // Path("") silently becomes cwd; reject empty flags up front so
-            // a typo cannot widen the daemon's allowlist to the launch dir.
+            config_dir,
+            state,
+        } => {
+            let paths = device_paths(&config_dir, &state);
+            cmd_device_approve(&paths, &approval_id, yes, no, json)
+        }
+        DeviceCommand::Daemon {
+            workspaces,
+            once,
+            config_dir,
+            state,
+            node_id,
+            display_name,
+            no_refresh,
+        } => {
             if workspaces.iter().any(|item| item.trim().is_empty()) {
                 eprintln!("error: invalid workspace");
                 return 1;
             }
-            let _ = once;
-            // TODO(bridge-device): DeviceTools + DeviceLink daemon.
-            wiring::todo_error("bridge-device", "device daemon")
+            let paths = device_paths(&config_dir, &state);
+            let options = host::DaemonOptions {
+                workspaces: workspaces.iter().map(PathBuf::from).collect(),
+                once,
+                node_id,
+                display_name,
+                no_refresh,
+                gateway_url: None,
+            };
+            match runtime().block_on(host::run_daemon(&paths, options)) {
+                Ok(()) => 0,
+                Err("not_enrolled") => {
+                    eprintln!(
+                        "error: device is not enrolled; \
+                               run `device enroll --contact EMAIL`"
+                    );
+                    1
+                }
+                Err(code) => {
+                    eprintln!("error: {code}");
+                    1
+                }
+            }
         }
-        DeviceCommand::Status { json } => {
-            let mut status = wiring::device_status_local();
-            status["mode"] = json!(load_approval_mode().as_str());
-            print_value(&status, json);
+        DeviceCommand::Status {
+            json,
+            config_dir,
+            state,
+        } => {
+            let paths = device_paths(&config_dir, &state);
+            print_value(&host::device_status(&paths), json);
             0
         }
-        DeviceCommand::Refresh { .. } => {
-            // TODO(bridge-device): DeviceAuth::refresh, whitelisted output.
-            wiring::todo_error("bridge-device", "device refresh")
+        DeviceCommand::Refresh {
+            json,
+            config_dir,
+            state,
+        } => {
+            let paths = device_paths(&config_dir, &state);
+            match runtime().block_on(paths.auth().refresh()) {
+                Ok(result) => {
+                    // Whitelist: no token/id from a collaborator is echoed.
+                    let clean = json!({
+                        "status": result["status"].as_str()
+                            .filter(|s| !s.is_empty() && s.len() <= 32
+                                && s.chars().all(|c| c.is_ascii_lowercase()
+                                    || c.is_ascii_digit() || c == '_'))
+                            .unwrap_or("refreshed"),
+                        "enrolled": result["enrolled"].as_bool().unwrap_or(false),
+                        "message": "device token refreshed",
+                    });
+                    if json {
+                        println!("{}", json_line(&clean));
+                    } else {
+                        println!("device token refreshed");
+                    }
+                    0
+                }
+                Err(err) => {
+                    eprintln!("error: {}", err.0);
+                    1
+                }
+            }
         }
-        DeviceCommand::Enroll { .. } => {
-            // TODO(bridge-device): DeviceAuth::enroll. The OTP is never read
-            // here: do not collect a secret this binary cannot yet use.
-            wiring::todo_error("bridge-device", "device enroll")
+        DeviceCommand::Enroll {
+            contact,
+            json,
+            config_dir,
+            state,
+        } => {
+            let paths = device_paths(&config_dir, &state);
+            let otp = if contact.is_none() {
+                match read_otp_no_echo() {
+                    Some(code) if !code.trim().is_empty() => Some(code),
+                    _ => {
+                        eprintln!("error: verification code required");
+                        return 1;
+                    }
+                }
+            } else {
+                None
+            };
+            let result =
+                runtime().block_on(paths.auth().enroll(contact.as_deref(), otp.as_deref()));
+            match result {
+                Ok(result) => {
+                    print_value(&result, json);
+                    0
+                }
+                Err(_) => {
+                    eprintln!("error: device enrolment failed");
+                    1
+                }
+            }
         }
         DeviceCommand::Autostart { command } => {
-            let (result, json) = match command {
-                AutostartCommand::Install { json } => (
-                    wiring::autostart_install(&[
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                    ]),
-                    json,
-                ),
-                AutostartCommand::Status { json } => (
-                    Ok(json!({
-                        "installed": wiring::autostart_unit_path().exists(),
-                        "unit": wiring::autostart_unit_path().to_string_lossy(),
-                    })),
-                    json,
-                ),
-                AutostartCommand::Remove { json } => (wiring::autostart_remove(), json),
-            };
+            let (result, json, commands): (Result<Value, &'static str>, bool, &[&str]) =
+                match command {
+                    AutostartCommand::Install {
+                        json,
+                        workspaces,
+                        config_dir,
+                    } => {
+                        let paths = device_paths(&config_dir, &None);
+                        let executable = std::env::current_exe()
+                            .unwrap_or_else(|_| PathBuf::from("muse-cli-bridge"));
+                        let roots: Vec<PathBuf> = workspaces.iter().map(PathBuf::from).collect();
+                        (
+                            host::autostart_install(&paths, &executable, &roots),
+                            json,
+                            &[
+                                "systemctl --user daemon-reload",
+                                "systemctl --user enable --now muse-cli-bridge.service",
+                            ],
+                        )
+                    }
+                    AutostartCommand::Status { json } => (Ok(host::autostart_status()), json, &[]),
+                    AutostartCommand::Remove { json } => (
+                        host::autostart_remove(),
+                        json,
+                        &[
+                            "systemctl --user disable --now muse-cli-bridge.service",
+                            "systemctl --user daemon-reload",
+                        ],
+                    ),
+                };
             match result {
                 Ok(value) => {
                     print_value(&value, json);
+                    for command in commands {
+                        if json {
+                            eprintln!("{command}");
+                        } else {
+                            println!("{command}");
+                        }
+                    }
                     0
                 }
                 Err(code) => {
-                    eprintln!("error: {code}");
+                    eprintln!("error: autostart {}", code.replace('_', " "));
                     1
                 }
             }
         }
-        DeviceCommand::Register { yes, json } => {
-            if !yes {
-                eprintln!("error: --yes is required for local registration");
-                return 1;
+        DeviceCommand::Register {
+            yes,
+            json,
+            config_dir,
+            state,
+        } => {
+            let paths = device_paths(&config_dir, &state);
+            let result = host::device_register(&paths, yes);
+            if result["status"].as_str() == Some("confirmation_required") {
+                eprintln!(
+                    "error: device registration requires --yes; \
+                           nothing was changed"
+                );
             }
-            match wiring::device_register_local() {
-                Ok(value) => {
-                    print_value(&value, json);
-                    0
-                }
-                Err(code) => {
-                    eprintln!("error: {code}");
-                    1
-                }
+            let failed = result["status"].as_str() == Some("registration_failed");
+            print_value(&result, json);
+            if failed {
+                1
+            } else {
+                0
             }
         }
     }
 }
 
-fn cmd_device_approve(approval_id: &str, yes: bool, no: bool, json: bool) -> i32 {
+fn cmd_device_approve(
+    paths: &bridge_device::host::DevicePaths,
+    approval_id: &str,
+    yes: bool,
+    no: bool,
+    json: bool,
+) -> i32 {
     if approval_id.trim().is_empty() {
         eprintln!("error: unknown approval");
         return 1;
@@ -755,7 +1019,6 @@ fn cmd_device_approve(approval_id: &str, yes: bool, no: bool, json: bool) -> i32
     } else if no {
         "no"
     } else if json {
-        // Machine mode never prompts: it would pollute the JSON line.
         eprintln!("error: --yes or --no is required with --json");
         return 1;
     } else {
@@ -772,7 +1035,7 @@ fn cmd_device_approve(approval_id: &str, yes: bool, no: bool, json: bool) -> i32
             "no"
         }
     };
-    let workflow = wiring::device_workflow();
+    let workflow = bridge_device::host::approval_workflow(paths);
     let pending = workflow.pending_approvals();
     let Some(item) = pending
         .iter()

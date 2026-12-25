@@ -102,7 +102,7 @@ impl DeviceTools {
         }
         let next = offset + returned;
         Ok(
-            json!({"path": rel_display(&self.roots, &path), "content": out,
+            json!({"path": rel_display(&self.roots_snapshot(), &path), "content": out,
             "total_lines": lines.len(), "offset": offset, "lines_returned": returned,
             "next_offset": if next <= lines.len() { json!(next) } else { Value::Null },
             "truncated": next <= lines.len()}),
@@ -113,7 +113,7 @@ impl DeviceTools {
         let path = self.resolve_write(req_str(p, "path")?)?;
         let content = req_str(p, "content")?;
         self.write_bytes_atomic(&path, content.as_bytes())?;
-        Ok(json!({"path": rel_display(&self.roots, &path), "bytes": content.len()}))
+        Ok(json!({"path": rel_display(&self.roots_snapshot(), &path), "bytes": content.len()}))
     }
 
     pub(crate) fn code_edit(&self, p: &Map<String, Value>) -> TResult<Value> {
@@ -139,7 +139,7 @@ impl DeviceTools {
         };
         self.write_bytes_atomic(&path, updated.as_bytes())?;
         Ok(
-            json!({"path": rel_display(&self.roots, &path), "replacements": if opt_bool(p, "replace_all") { count } else { 1 }}),
+            json!({"path": rel_display(&self.roots_snapshot(), &path), "replacements": if opt_bool(p, "replace_all") { count } else { 1 }}),
         )
     }
 
@@ -147,7 +147,7 @@ impl DeviceTools {
         let path = self.resolve_write(req_str(p, "path")?)?;
         fs::remove_file(&path).map_err(|_| ToolError("not_found"))?;
         self.cache.lock().unwrap().remove(&path);
-        Ok(json!({"path": rel_display(&self.roots, &path), "deleted": true}))
+        Ok(json!({"path": rel_display(&self.roots_snapshot(), &path), "deleted": true}))
     }
 
     pub(crate) fn code_rename(&self, p: &Map<String, Value>) -> TResult<Value> {
@@ -157,7 +157,9 @@ impl DeviceTools {
             fs::create_dir_all(parent).map_err(|_| ToolError("file_unwritable"))?;
         }
         fs::rename(&src, &dst).map_err(|_| ToolError("file_unwritable"))?;
-        Ok(json!({"src": rel_display(&self.roots, &src), "dst": rel_display(&self.roots, &dst)}))
+        Ok(
+            json!({"src": rel_display(&self.roots_snapshot(), &src), "dst": rel_display(&self.roots_snapshot(), &dst)}),
+        )
     }
 
     pub(crate) fn code_copy(&self, p: &Map<String, Value>) -> TResult<Value> {
@@ -166,7 +168,7 @@ impl DeviceTools {
         let data = self.read_bytes_cached(&src)?;
         self.write_bytes_atomic(&dst, &data)?;
         Ok(
-            json!({"src": rel_display(&self.roots, &src), "dst": rel_display(&self.roots, &dst), "bytes": data.len()}),
+            json!({"src": rel_display(&self.roots_snapshot(), &src), "dst": rel_display(&self.roots_snapshot(), &dst), "bytes": data.len()}),
         )
     }
 
@@ -176,7 +178,7 @@ impl DeviceTools {
             return err("protected_config");
         }
         fs::create_dir_all(&path).map_err(|_| ToolError("file_unwritable"))?;
-        Ok(json!({"path": rel_display(&self.roots, &path), "created": true}))
+        Ok(json!({"path": rel_display(&self.roots_snapshot(), &path), "created": true}))
     }
 
     fn walk_files(&self, base: &Path, cap: usize) -> Vec<PathBuf> {
@@ -207,7 +209,7 @@ impl DeviceTools {
     pub(crate) fn code_list(&self, p: &Map<String, Value>) -> TResult<Value> {
         let base = match opt_str(p, "path") {
             Some(r) => self.resolve(r)?,
-            None => self.roots[0].clone(),
+            None => self.primary_root(),
         };
         let limit = (opt_u64(p, "limit").unwrap_or(200) as usize).clamp(1, 2000);
         let pattern = opt_str(p, "pattern").map(|s| s.to_string());
@@ -228,7 +230,7 @@ impl DeviceTools {
             if matches.len() >= limit {
                 break;
             }
-            let rel = rel_display(&self.roots, &file);
+            let rel = rel_display(&self.roots_snapshot(), &file);
             if let Some(pat) = &pattern {
                 let ok = glob::Pattern::new(pat)
                     .map(|g| g.matches(&rel))
@@ -260,7 +262,7 @@ impl DeviceTools {
         let query = req_str(p, "query")?;
         let base = match opt_str(p, "path") {
             Some(r) => self.resolve(r)?,
-            None => self.roots[0].clone(),
+            None => self.primary_root(),
         };
         let cap = if structured { 500 } else { 200 };
         let limit = (opt_u64(p, "limit").unwrap_or(cap as u64) as usize).clamp(1, cap);
@@ -283,13 +285,13 @@ impl DeviceTools {
                 if re.is_match(&clipped) {
                     if structured {
                         matches.push(
-                            json!({"path": rel_display(&self.roots, &file), "line": i + 1,
+                            json!({"path": rel_display(&self.roots_snapshot(), &file), "line": i + 1,
                             "text": clipped.chars().take(500).collect::<String>()}),
                         );
                     } else {
                         matches.push(json!(format!(
                             "{}:{}:{}",
-                            rel_display(&self.roots, &file),
+                            rel_display(&self.roots_snapshot(), &file),
                             i + 1,
                             clipped.chars().take(500).collect::<String>()
                         )));
@@ -307,7 +309,7 @@ impl DeviceTools {
         let path = self.resolve(req_str(p, "path")?)?;
         let md = fs::symlink_metadata(&path).map_err(|_| ToolError("not_found"))?;
         Ok(
-            json!({"path": rel_display(&self.roots, &path), "exists": true,
+            json!({"path": rel_display(&self.roots_snapshot(), &path), "exists": true,
             "is_file": md.is_file(), "is_dir": md.is_dir(),
             "is_symlink": md.file_type().is_symlink(), "size": md.len(),
             "mode": format!("{:o}", md.permissions().mode() & 0o7777), "mtime": md.mtime()}),
@@ -324,7 +326,7 @@ impl DeviceTools {
         }
         let chunk = &data[offset..(offset + length).min(data.len())];
         Ok(
-            json!({"path": rel_display(&self.roots, &path), "base64": B64.encode(chunk),
+            json!({"path": rel_display(&self.roots_snapshot(), &path), "base64": B64.encode(chunk),
             "offset": offset, "bytes": chunk.len(), "total": data.len(),
             "sha256": format!("{:x}", Sha256::digest(chunk))}),
         )
@@ -348,7 +350,7 @@ impl DeviceTools {
         data.extend_from_slice(&chunk);
         self.write_bytes_atomic(&path, &data)?;
         Ok(
-            json!({"path": rel_display(&self.roots, &path), "size": data.len(),
+            json!({"path": rel_display(&self.roots_snapshot(), &path), "size": data.len(),
             "sha256": format!("{:x}", Sha256::digest(&chunk))}),
         )
     }
@@ -357,7 +359,7 @@ impl DeviceTools {
         let path = self.resolve(req_str(p, "path")?)?;
         let data = self.read_bytes_cached(&path)?;
         Ok(
-            json!({"path": rel_display(&self.roots, &path), "size": data.len(),
+            json!({"path": rel_display(&self.roots_snapshot(), &path), "size": data.len(),
             "sha256": format!("{:x}", Sha256::digest(&data))}),
         )
     }
@@ -390,7 +392,7 @@ impl DeviceTools {
     fn git_cwd(&self, p: &Map<String, Value>) -> TResult<PathBuf> {
         match opt_str(p, "path") {
             Some(r) => self.resolve(r),
-            None => Ok(self.roots[0].clone()),
+            None => Ok(self.primary_root()),
         }
     }
 
