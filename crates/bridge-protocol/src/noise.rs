@@ -1836,10 +1836,180 @@ impl Engine for NoiseEngine {
         self.client.close().await;
     }
 }
+
+// --- dedicated brain session -------------------------------------------------------
+// When MUSE_BRIDGE_BRAIN_SESSION_NAME is set (e.g. DeskDive) and a brain
+// request carries no session_id, chat_collect resolves a dedicated,
+// persistent gateway session instead of falling into the main chat.
+// The id is persisted under ~/.config/muse-cli-bridge/ (mode 0600);
+// session.start creates it once and session.rename names it. Any failure
+// is a clear error chunk: never a silent fallback to the main chat.
+fn brain_session_name() -> Option<String> {
+    std::env::var("MUSE_BRIDGE_BRAIN_SESSION_NAME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn brain_session_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "brain".to_string()
+    } else {
+        slug
+    }
+}
+
+fn brain_session_path_in(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("brain-session-{}.json", brain_session_slug(name)))
+}
+
+fn brain_session_path(name: &str) -> PathBuf {
+    let dir = dirs::home_dir()
+        .unwrap_or_default()
+        .join(".config/muse-cli-bridge");
+    brain_session_path_in(&dir, name)
+}
+
+/// Extract a session id from common gateway shapes:
+/// {session_id}, {id}, {result:{session_id|id|session:{...}}}, {session:{...}}.
+fn extract_session_id(value: &Value) -> Option<String> {
+    fn direct(value: &Value) -> Option<String> {
+        for key in ["session_id", "sessionId", "id"] {
+            if let Some(id) = value.get(key).and_then(Value::as_str) {
+                let id = id.trim();
+                if !id.is_empty() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        None
+    }
+    if let Some(id) = direct(value) {
+        return Some(id);
+    }
+    for key in ["result", "session", "data", "body"] {
+        if let Some(nested) = value.get(key) {
+            if let Some(id) = extract_session_id(nested) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn read_persisted_brain_session(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    extract_session_id(&parsed)
+}
+
+fn persist_brain_session(path: &Path, name: &str, session_id: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| "brain session: cannot create config dir".to_string())?;
+    }
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let payload = json!({"name": name, "session_id": session_id}).to_string();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| "brain session: cannot write session file".to_string())?;
+    file.write_all(payload.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .map_err(|_| "brain session: cannot write session file".to_string())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| "brain session: cannot chmod session file".to_string())?;
+    Ok(())
+}
+
+fn brain_session_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+async fn resolve_brain_session(client: &NoiseClient, name: &str) -> Result<String, String> {
+    // Serialize first-time creation so parallel brain requests cannot
+    // each create (and persist over) a different dedicated session.
+    let _guard = brain_session_lock().lock().await;
+    let path = brain_session_path(name);
+    if let Some(id) = read_persisted_brain_session(&path) {
+        return Ok(id);
+    }
+    let raw = client
+        .request_raw("session.start", Some(&json!({})), None)
+        .await
+        .map_err(|err| format!("session.start failed: {err}"))?;
+    let parsed = json_body(&raw).map_err(|err| format!("session.start failed: {err}"))?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err("session.start failed: gateway returned ok=false".to_string());
+    }
+    let session_id = extract_session_id(&parsed)
+        .ok_or_else(|| "session.start failed: no session id in gateway reply".to_string())?;
+    persist_brain_session(&path, name, &session_id)?;
+    // Naming is best-effort; the persisted id is what routes requests.
+    let _ = client
+        .request_raw(
+            "session.rename",
+            Some(&json!({"session_id": session_id, "name": name})),
+            None,
+        )
+        .await;
+    Ok(session_id)
+}
+
+/// Persona prefix applied only to dedicated brain sessions: in that
+/// session the agent literally is the named resident agent.
+fn apply_brain_persona(prompt: String, dedicated_name: Option<&str>) -> String {
+    match dedicated_name {
+        None => prompt,
+        Some(name) => format!(
+            "[Sessão dedicada: {name}]\nVocê é o {name}, o agente residente na tela do Rian. Nesta sessão você é literalmente o {name}, não um assistente genérico. Responda curto, em pt-BR. Quando houver tools listadas, execute por elas em vez de só descrever. Seu texto é falado e exibido no HUD do Rian, então seja direto e sem rodeios.\n\n{prompt}"
+        ),
+    }
+}
+
 async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> {
     let allowed_tools = tool_names(&req);
-    let mut body = json!({"items": [{"type": "text", "text": render_prompt(&req)}]});
-    let scope = match &req.session_id {
+    // Dedicated brain session: only when the request has no session of
+    // its own and MUSE_BRIDGE_BRAIN_SESSION_NAME is configured. Failure
+    // is an explicit error, never a silent fall into the main chat.
+    let dedicated_name = if req.session_id.is_none() {
+        brain_session_name()
+    } else {
+        None
+    };
+    let effective_session_id = match &req.session_id {
+        Some(id) => Some(id.clone()),
+        None => match &dedicated_name {
+            Some(name) => match resolve_brain_session(&client, name).await {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    return vec![Chunk::new(ChunkKind::Error).with_data(json!({
+                        "error": format!(
+                            "brain dedicated session '{name}' unavailable: {err}; refusing to fall back to the main chat"
+                        )
+                    }))];
+                }
+            },
+            None => None,
+        },
+    };
+    let prompt = apply_brain_persona(render_prompt(&req), dedicated_name.as_deref());
+    let mut body = json!({"items": [{"type": "text", "text": prompt}]});
+    let scope = match &effective_session_id {
         Some(id) => {
             body["session_id"] = json!(id);
             json!({"session_id": id})
@@ -2133,6 +2303,59 @@ mod tests {
         assert_eq!(logical_route("chat.send"), Some("chat.stream"));
         assert_eq!(service_id("daemon"), Some(0));
         assert_eq!(service_id("yolk"), Some(5));
+    }
+
+    #[test]
+    fn brain_session_id_extraction_common_shapes() {
+        assert_eq!(
+            extract_session_id(&json!({"session_id": "s1"})).as_deref(),
+            Some("s1")
+        );
+        assert_eq!(
+            extract_session_id(&json!({"id": "s2"})).as_deref(),
+            Some("s2")
+        );
+        assert_eq!(
+            extract_session_id(&json!({"ok": true, "result": {"session_id": "s3"}})).as_deref(),
+            Some("s3")
+        );
+        assert_eq!(
+            extract_session_id(&json!({"result": {"session": {"id": "s4"}}})).as_deref(),
+            Some("s4")
+        );
+        assert_eq!(extract_session_id(&json!({"result": {}})), None);
+        assert_eq!(extract_session_id(&json!({"session_id": "  "})), None);
+    }
+
+    #[test]
+    fn brain_session_slug_and_persistence_roundtrip() {
+        assert_eq!(brain_session_slug("DeskDive"), "deskdive");
+        assert_eq!(brain_session_slug("Meu Agente! 2"), "meu-agente-2");
+        assert_eq!(brain_session_slug("!!!"), "brain");
+        let dir = tempfile_dir::Dir::new();
+        let path = brain_session_path_in(dir.path(), "DeskDive");
+        assert!(path.ends_with("brain-session-deskdive.json"));
+        assert_eq!(read_persisted_brain_session(&path), None);
+        persist_brain_session(&path, "DeskDive", "sess-123").unwrap();
+        assert_eq!(
+            read_persisted_brain_session(&path).as_deref(),
+            Some("sess-123")
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(read_persisted_brain_session(&path), None);
+    }
+
+    #[test]
+    fn brain_persona_only_when_dedicated() {
+        assert_eq!(apply_brain_persona("oi".to_string(), None), "oi");
+        let dedicated = apply_brain_persona("oi".to_string(), Some("DeskDive"));
+        assert!(dedicated.contains("Você é o DeskDive"));
+        assert!(dedicated.contains("pt-BR"));
+        assert!(dedicated.contains("HUD"));
+        assert!(dedicated.ends_with("oi"));
     }
 
     #[tokio::test]
