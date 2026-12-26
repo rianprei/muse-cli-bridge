@@ -44,7 +44,11 @@ impl Router {
     }
     /// Stream from the chosen engine; on a pre-stream health failure or an
     /// error chunk before any output, fall back to the next ranked engine
-    /// unless the request pinned an explicit engine.
+    /// unless the request pinned an explicit engine. Only the prefix up
+    /// to the first non-activity chunk is peeked for that decision; the
+    /// rest of the engine stream is forwarded chunk by chunk as it
+    /// arrives (the old collect-everything version held every delta
+    /// until the turn ended, so clients saw one burst at the end).
     pub fn chat(&self, req: ChatRequest) -> ChunkStream {
         let ranked = self.decision.ranked(&req).unwrap_or_default();
         let explicit = req.engine.is_some();
@@ -70,20 +74,37 @@ impl Router {
                     }
                     continue;
                 }
-                let chunks: Vec<Result<Chunk, BridgeError>> =
-                    engine.chat(req.clone()).collect().await;
-                let failed = chunks.iter().any(|c| {
-                    matches!(c,
-                    Ok(chunk) if chunk.kind == ChunkKind::Error)
-                });
-                if failed && !explicit && i + 1 < engines.len() {
-                    last_error = chunks
-                        .into_iter()
-                        .filter_map(|c| c.ok())
-                        .find(|c| c.kind == ChunkKind::Error);
-                    continue;
+                let mut stream = engine.chat(req.clone());
+                // Peek only until the first chunk that counts as output.
+                // Activity chunks are not output (the HTTP layer drops
+                // them), so an error after activities can still fall
+                // back; an error after real output cannot.
+                let mut prefix: Vec<Result<Chunk, BridgeError>> = Vec::new();
+                let mut first_error: Option<Chunk> = None;
+                loop {
+                    match stream.next().await {
+                        Some(Ok(chunk)) if chunk.kind == ChunkKind::Activity => {
+                            prefix.push(Ok(chunk));
+                        }
+                        Some(Ok(chunk)) if chunk.kind == ChunkKind::Error => {
+                            first_error = Some(chunk);
+                            break;
+                        }
+                        Some(item) => {
+                            prefix.push(item);
+                            break;
+                        }
+                        None => break,
+                    }
                 }
-                return futures::stream::iter(chunks).boxed();
+                if let Some(error) = first_error {
+                    if !explicit && i + 1 < engines.len() {
+                        last_error = Some(error);
+                        continue;
+                    }
+                    prefix.push(Ok(error));
+                }
+                return futures::stream::iter(prefix).chain(stream).boxed();
             }
             futures::stream::iter(vec![Ok(last_error.unwrap_or_else(|| {
                 Chunk::new(ChunkKind::Error).with_data(json!({"status": 503}))

@@ -49,7 +49,15 @@ const CHAT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
 /// chat.stream exchange waits for the whole agent turn (vision +
 /// tools can exceed the 30s default route timeout).
 const CHAT_SEND_TIMEOUT_MS: u64 = 240_000;
-const CHAT_STREAM_INTERVAL: Duration = Duration::from_millis(400);
+/// History poll cadence while a turn streams. Each poll is one Noise
+/// exchange on the serialized connection, so this is also the delta
+/// granularity floor seen by the client (was 400ms).
+const CHAT_STREAM_INTERVAL: Duration = Duration::from_millis(120);
+/// activity.list shares the serialized Noise connection with the
+/// history poll; asking every cycle doubled the cycle latency and
+/// delayed the next text delta. Activity only feeds the idle-break
+/// heuristic, so ~1s cadence is plenty.
+const CHAT_ACTIVITY_EVERY: u64 = 8;
 const CHAT_STREAM_IDLE: Duration = Duration::from_secs(6);
 /// Tool-using brain turns run device actions between text fragments;
 /// a 6s quiet gap there is normal work, not a finished reply.
@@ -888,6 +896,8 @@ impl GatewayConnection {
         timeout: Duration,
     ) -> Result<Vec<u8>, String> {
         let deadline = Instant::now() + timeout;
+        let exchange_started = Instant::now();
+        let frame_debug = std::env::var_os("MUSE_BRIDGE_STREAM_DEBUG").is_some();
         let stream_id = self.open(method, body, query).await?;
         let mut status: Option<i32> = None;
         let mut done = false;
@@ -897,6 +907,22 @@ impl GatewayConnection {
             let frame = self.read_service_frame(deadline).await?;
             if frame.stream_id != stream_id {
                 continue;
+            }
+            if frame_debug {
+                let (kind, bytes, end) = match &frame.kind {
+                    Some(service_frame::Kind::Response(r)) => {
+                        ("response", r.body.len(), r.end_body)
+                    }
+                    Some(service_frame::Kind::BodyChunk(c)) => {
+                        ("body_chunk", c.data.len(), c.end_body)
+                    }
+                    Some(service_frame::Kind::Reset(_)) => ("reset", 0, true),
+                    _ => ("other", 0, false),
+                };
+                eprintln!(
+                    "[stream-debug] exchange method={method} t={:.3}s kind={kind} bytes={bytes} end_body={end}",
+                    exchange_started.elapsed().as_secs_f64()
+                );
             }
             match frame.kind {
                 Some(service_frame::Kind::Response(resp)) => {
@@ -1648,16 +1674,61 @@ fn parse_tool_calls(text: &str, allowed: &[String]) -> (String, Vec<Value>) {
     (text[..start].trim().to_string(), calls)
 }
 
-/// Final reply as chunks: cleaned text delta, tool calls, final marker.
-fn final_chunks(text: String, seq: i64, allowed: &[String]) -> Vec<Chunk> {
+/// The prefix of a partial reply that is safe to stream to the client
+/// right now. In tool mode the reply may end with a ```tool_calls fence
+/// that must never reach the pill/TTS, so everything from the fence on
+/// is held back, as is a trailing partial fence ("``", "```tool_ca"...)
+/// that could still become one. Trailing whitespace is held too: the
+/// final clean text is trimmed, and streamed text cannot be retracted,
+/// so the emitted prefix must stay a prefix of that clean text.
+fn streamable_prefix(text: &str, allowed: &[String]) -> String {
+    if allowed.is_empty() {
+        return text.trim_end().to_string();
+    }
+    const FENCE: &str = "```tool_calls";
+    let safe = match text.find(FENCE) {
+        Some(start) => &text[..start],
+        None => {
+            let mut hold = 0;
+            for len in 1..FENCE.len() {
+                if text.ends_with(&FENCE[..len]) {
+                    hold = len;
+                }
+            }
+            &text[..text.len() - hold]
+        }
+    };
+    safe.trim().to_string()
+}
+
+/// Final reply as chunks: the not-yet-streamed suffix of the cleaned
+/// text as a delta, tool calls, final marker. `emitted` is what the
+/// client already received as incremental deltas for this reply, so
+/// the accumulated client text ends up exactly `clean` (append-only
+/// gateway text). If the gateway rewrote already-streamed text, no
+/// suffix can repair the client copy; emit no delta rather than a
+/// duplicated full text.
+fn final_chunks_reconciled(
+    text: String,
+    seq: i64,
+    allowed: &[String],
+    emitted: &str,
+) -> Vec<Chunk> {
     let (clean, calls) = if allowed.is_empty() {
         (text, Vec::new())
     } else {
         parse_tool_calls(&text, allowed)
     };
     let mut chunks = Vec::new();
-    if !allowed.is_empty() && !clean.is_empty() {
-        chunks.push(Chunk::text_delta(clean.clone()));
+    let suffix = if emitted.is_empty() {
+        clean.as_str()
+    } else if let Some(rest) = clean.strip_prefix(emitted) {
+        rest
+    } else {
+        ""
+    };
+    if !suffix.is_empty() {
+        chunks.push(Chunk::text_delta(suffix.to_string()));
     }
     if !calls.is_empty() {
         chunks.push(Chunk::new(ChunkKind::ToolCall).with_data(Value::Array(calls)));
@@ -1969,7 +2040,7 @@ impl NoiseClient {
         let mut buf: Vec<u8> = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let frame = match conn
-                .read_service_frame(Instant::now() + Duration::from_secs(2))
+                .read_service_frame(Instant::now() + Duration::from_millis(250))
                 .await
             {
                 Ok(frame) => frame,
@@ -2031,6 +2102,7 @@ impl NoiseClient {
 pub struct NoiseEngine {
     cookie_path: PathBuf,
     client: Arc<NoiseClient>,
+    sub_client: Arc<NoiseClient>,
 }
 impl NoiseEngine {
     pub fn new() -> Self {
@@ -2049,6 +2121,7 @@ impl NoiseEngine {
         let cookie_path = config.cookie_path.clone();
         Self {
             cookie_path,
+            sub_client: Arc::new(NoiseClient::new(config.clone())),
             client: Arc::new(NoiseClient::new(config)),
         }
     }
@@ -2157,11 +2230,19 @@ impl Engine for NoiseEngine {
         Health::ok()
     }
     fn chat(&self, req: ChatRequest) -> ChunkStream {
+        // Real streaming: the producer task pushes each chunk the moment
+        // a history poll observes it; the client sees deltas during the
+        // turn, not one burst at the end. Dropping the stream closes
+        // the channel and the producer stops polling.
         let client = self.client.clone();
-        Box::pin(
-            futures::stream::once(async move { chat_collect(client, req).await })
-                .flat_map(|chunks| futures::stream::iter(chunks.into_iter().map(Ok))),
-        )
+        let sub_client = self.sub_client.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Chunk, bridge_core::BridgeError>>(64);
+        tokio::spawn(async move {
+            chat_stream(client, sub_client, req, tx).await;
+        });
+        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }))
     }
     async fn close(&self) {
         self.client.close().await;
@@ -2170,7 +2251,7 @@ impl Engine for NoiseEngine {
 
 // --- dedicated brain session -------------------------------------------------------
 // When MUSE_BRIDGE_BRAIN_SESSION_NAME is set (e.g. DeskDive) and a brain
-// request carries no session_id, chat_collect resolves a dedicated,
+// request carries no session_id, chat_stream resolves a dedicated,
 // persistent gateway session instead of falling into the main chat.
 // The id is persisted under ~/.config/muse-cli-bridge/ (mode 0600);
 // session.start creates it once and session.rename names it. Any failure
@@ -2381,7 +2462,18 @@ fn apply_brain_persona(prompt: String, dedicated_name: Option<&str>) -> String {
     }
 }
 
-async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> {
+type ChunkTx = tokio::sync::mpsc::Sender<Result<Chunk, bridge_core::BridgeError>>;
+
+/// One brain turn, streamed: every chunk is pushed to `tx` in the poll
+/// cycle that observes it. Returns early when the receiver is gone
+/// (client disconnect), so a dropped stream stops the history polling
+/// instead of running the turn to completion in the background.
+async fn chat_stream(
+    client: Arc<NoiseClient>,
+    sub_client: Arc<NoiseClient>,
+    req: ChatRequest,
+    tx: ChunkTx,
+) {
     let allowed_tools = tool_names(&req);
     // Dedicated brain session: only when the request has no session of
     // its own and MUSE_BRIDGE_BRAIN_SESSION_NAME is configured. Failure
@@ -2398,11 +2490,14 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
                 Ok(id) => Some(id),
                 Err(err) => {
                     eprintln!("brain dedicated session '{name}' unavailable: {err}");
-                    return vec![Chunk::new(ChunkKind::Error).with_data(json!({
-                        "error": format!(
-                            "brain dedicated session '{name}' unavailable: {err}; refusing to fall back to the main chat"
-                        )
-                    }))];
+                    let _ = tx
+                        .send(Ok(Chunk::new(ChunkKind::Error).with_data(json!({
+                            "error": format!(
+                                "brain dedicated session '{name}' unavailable: {err}; refusing to fall back to the main chat"
+                            )
+                        }))))
+                        .await;
+                    return;
                 }
             },
             None => None,
@@ -2453,13 +2548,70 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
         .await
     {
         Ok(raw) => raw,
-        Err(err) => return vec![Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))],
+        Err(err) => {
+            let _ = tx
+                .send(Ok(
+                    Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))
+                ))
+                .await;
+            return;
+        }
     };
     let baseline = history_events(&baseline_raw)
         .iter()
         .map(|e| safe_seq(e.get("seq")))
         .max()
         .unwrap_or(0);
+    // Text already streamed to the client, per assistant seq, plus the
+    // concatenation for the no-final tail. Shared by the subscribe
+    // phase and the history-poll fallback so neither duplicates text
+    // the other already emitted.
+    let mut emitted: HashMap<i64, String> = HashMap::new();
+    let mut emitted_total = String::new();
+    let mut frozen: HashSet<i64> = HashSet::new();
+    // Subscribe phase setup: chat.subscribe pushes real delta records
+    // (delta.message_start / delta.text_append / delta.message_done,
+    // ~25ms cadence, proven live 2026-12-26) while chat.history only
+    // exposes a frozen fragment then the completed text. Subscribe
+    // must be established before chat.send so no delta is missed; if
+    // it cannot establish, the history poll below still runs.
+    let stream_debug = std::env::var_os("MUSE_BRIDGE_STREAM_DEBUG").is_some();
+    let mut subscribe_stop: Option<Arc<AtomicBool>> = None;
+    let mut records: Option<tokio::sync::mpsc::UnboundedReceiver<Value>> = None;
+    if let Some(session_id) = &effective_session_id {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rec_tx, mut rec_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let sub = sub_client.clone();
+        let stop_task = stop.clone();
+        let sub_body = json!({"session_id": session_id});
+        tokio::spawn(async move {
+            let _ = sub
+                .subscribe(
+                    "chat.subscribe",
+                    &sub_body,
+                    move |record| {
+                        let _ = rec_tx.send(record);
+                    },
+                    &stop_task,
+                )
+                .await;
+        });
+        // First record (snapshot/status) proves the subscription is
+        // live. Drain pre-send records: only this turn's deltas count.
+        match tokio::time::timeout(Duration::from_secs(4), rec_rx.recv()).await {
+            Ok(Some(_)) => {
+                while rec_rx.try_recv().is_ok() {}
+                subscribe_stop = Some(stop);
+                records = Some(rec_rx);
+            }
+            _ => {
+                stop.store(true, Ordering::Relaxed);
+                if stream_debug {
+                    eprintln!("[stream-debug] subscribe not established; history fallback");
+                }
+            }
+        }
+    }
     let send_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -2468,10 +2620,14 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
         Ok(raw) => raw,
         Err(err) => {
             eprintln!("brain chat.send failed: {err}");
-            return vec![Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))];
+            let _ = tx
+                .send(Ok(
+                    Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))
+                ))
+                .await;
+            return;
         }
     };
-    let mut out: Vec<Chunk> = Vec::new();
     let mut seen: HashMap<i64, String> = HashMap::new();
     let mut finished: HashSet<i64> = HashSet::new();
     let mut activities: HashSet<(String, String)> = HashSet::new();
@@ -2479,63 +2635,272 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
     let deadline = Instant::now() + CHAT_POLL_TIMEOUT;
     let mut last_change = Instant::now();
     let mut sent_final = 0usize;
+    // Subscribe consumption: forward text_append deltas as they land.
+    // Any exit other than message_done / disconnect falls through to
+    // the history poll, which reconciles against `emitted`.
+    if let (Some(mut rec_rx), Some(stop)) = (records.take(), subscribe_stop.take()) {
+        let session_id = effective_session_id.clone().unwrap_or_default();
+        let mut accepted: HashSet<String> = HashSet::new();
+        let mut accumulated: HashMap<String, String> = HashMap::new();
+        let mut message_seq: HashMap<String, i64> = HashMap::new();
+        let mut saw_start = false;
+        let phase_started = Instant::now();
+        let mut last_record = Instant::now();
+        let subscribe_deadline = Instant::now() + CHAT_POLL_TIMEOUT;
+        'subscribe: loop {
+            let idle_limit = if saw_start {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(15)
+            };
+            let idle_since = if saw_start {
+                last_record
+            } else {
+                phase_started
+            };
+            if Instant::now() >= subscribe_deadline || idle_since.elapsed() >= idle_limit {
+                break 'subscribe;
+            }
+            let record = match tokio::time::timeout(Duration::from_millis(250), rec_rx.recv()).await
+            {
+                Ok(Some(record)) => record,
+                Ok(None) => break 'subscribe,
+                Err(_) => continue 'subscribe,
+            };
+            last_record = Instant::now();
+            let event = record.get("event").and_then(Value::as_str).unwrap_or("");
+            let payload = record.get("payload").cloned().unwrap_or_else(|| json!({}));
+            if let Some(sid) = payload.get("session_id").and_then(Value::as_str) {
+                if sid != session_id {
+                    continue 'subscribe;
+                }
+            }
+            let followup = |value: Option<&Value>| match value {
+                Some(Value::String(id)) => !id.is_empty(),
+                Some(Value::Null) | None => false,
+                Some(_) => true,
+            };
+            match event {
+                "delta.message_start" => {
+                    if stream_debug {
+                        eprintln!(
+                            "[stream-debug] message_start seq={} message_seq={} baseline={baseline} reply_followup={} parent_followup={} session_match={}",
+                            safe_seq(record.get("seq")),
+                            safe_seq(payload.get("message_seq")),
+                            followup(payload.get("reply_to_message_id")),
+                            followup(payload.get("parent_agent_id")),
+                            payload.get("session_id").and_then(Value::as_str)
+                                == Some(session_id.as_str())
+                        );
+                    }
+                    // parent_agent_id is set even for top-level replies
+                    // (proven live); reply_to_message_id is the followup
+                    // marker, same rule as the history path.
+                    if followup(payload.get("reply_to_message_id")) {
+                        continue 'subscribe;
+                    }
+                    let seq = safe_seq(payload.get("message_seq"));
+                    if seq <= baseline {
+                        continue 'subscribe;
+                    }
+                    if let Some(id) = payload.get("message_id").and_then(Value::as_str) {
+                        accepted.insert(id.to_string());
+                        message_seq.insert(id.to_string(), seq);
+                        saw_start = true;
+                        if stream_debug {
+                            eprintln!("[stream-debug] subscribe message_start seq={seq}");
+                        }
+                    }
+                }
+                "delta.text_append" => {
+                    let Some(id) = payload.get("message_id").and_then(Value::as_str) else {
+                        continue 'subscribe;
+                    };
+                    if !accepted.contains(id) {
+                        continue 'subscribe;
+                    }
+                    let Some(text) = payload.get("text").and_then(Value::as_str) else {
+                        continue 'subscribe;
+                    };
+                    let full = accumulated.entry(id.to_string()).or_default();
+                    full.push_str(text);
+                    let seq = message_seq.get(id).copied().unwrap_or(0);
+                    if seq > 0 && !frozen.contains(&seq) {
+                        let target = streamable_prefix(full, &allowed_tools);
+                        let already = emitted.get(&seq).cloned().unwrap_or_default();
+                        match target.strip_prefix(&already) {
+                            Some(delta) if !delta.is_empty() => {
+                                let delta = delta.to_string();
+                                emitted.insert(seq, target);
+                                emitted_total.push_str(&delta);
+                                let chunk = Chunk::text_delta(delta).with_data(json!({"seq": seq}));
+                                if tx.send(Ok(chunk)).await.is_err() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                            Some(_) => {}
+                            None => {
+                                frozen.insert(seq);
+                            }
+                        }
+                    }
+                }
+                "delta.message_done" => {
+                    let Some(id) = payload.get("message_id").and_then(Value::as_str) else {
+                        continue 'subscribe;
+                    };
+                    if !accepted.contains(id) {
+                        continue 'subscribe;
+                    }
+                    let seq = message_seq.get(id).copied().unwrap_or(0);
+                    let mut full = accumulated.get(id).cloned().unwrap_or_default();
+                    if full.is_empty() {
+                        if let Some(transcript) = payload.get("transcript").and_then(Value::as_str)
+                        {
+                            full = transcript.to_string();
+                        }
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    if full.is_empty() && emitted_total.is_empty() {
+                        // Let the history poll decide (empty reply vs
+                        // a final the subscription did not carry).
+                        break 'subscribe;
+                    }
+                    let already = emitted.get(&seq).cloned().unwrap_or_default();
+                    for chunk in final_chunks_reconciled(full, seq, &allowed_tools, &already) {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                    }
+                    return;
+                }
+                "agent.status" => {
+                    if let Some(text) = payload.get("activity_text").and_then(Value::as_str) {
+                        if !text.is_empty() {
+                            let chunk = Chunk::new(ChunkKind::Activity).with_data(json!({
+                                "type": "agent.status",
+                                "title": text,
+                            }));
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                stop.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        if stream_debug {
+            eprintln!("[stream-debug] subscribe phase ended; history fallback");
+        }
+    }
+    let turn_started = Instant::now();
+    let mut cycle: u64 = 0;
     while Instant::now() < deadline {
-        tokio::time::sleep(CHAT_STREAM_INTERVAL).await;
+        if cycle > 0 {
+            tokio::time::sleep(CHAT_STREAM_INTERVAL).await;
+        }
+        cycle += 1;
         let mut changed = false;
+        let poll_started = Instant::now();
         if let Ok(raw) = client
-            .request_raw("chat.history", Some(&scoped(json!({"limit": 12}))), None)
+            .request_raw("chat.history", Some(&scoped(json!({"limit": 6}))), None)
             .await
         {
+            if stream_debug {
+                eprintln!(
+                    "[stream-debug] cycle={cycle} t={:.3}s history_rtt={:.3}s bytes={}",
+                    turn_started.elapsed().as_secs_f64(),
+                    poll_started.elapsed().as_secs_f64(),
+                    raw.len()
+                );
+            }
             let mut events = history_events(&raw);
             events.sort_by_key(|e| safe_seq(e.get("seq")));
             for event in &events {
                 let Some((text, completed, seq)) = assistant_event_view(event, baseline) else {
                     continue;
                 };
+                if stream_debug {
+                    eprintln!(
+                        "[stream-debug] cycle={cycle} seq={seq} completed={completed} text_len={}",
+                        text.len()
+                    );
+                }
                 if completed {
                     if finished.insert(seq) {
                         sent_final += 1;
                         changed = true;
-                        out.extend(final_chunks(text, seq, &allowed_tools));
+                        let already = emitted.get(&seq).cloned().unwrap_or_default();
+                        for chunk in final_chunks_reconciled(text, seq, &allowed_tools, &already) {
+                            if chunk.kind == ChunkKind::TextDelta {
+                                emitted_total.push_str(&chunk.text);
+                            }
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                return;
+                            }
+                        }
                     }
                 } else {
                     let previous = seen.get(&seq).cloned().unwrap_or_default();
                     if text != previous {
                         seen.insert(seq, text.clone());
                         changed = true;
-                        let delta = text.strip_prefix(&previous).unwrap_or(&text);
-                        if !delta.is_empty() && allowed_tools.is_empty() {
-                            out.push(
-                                Chunk::text_delta(delta.to_string()).with_data(json!({"seq": seq})),
-                            );
+                        if !frozen.contains(&seq) {
+                            let target = streamable_prefix(&text, &allowed_tools);
+                            let already = emitted.get(&seq).cloned().unwrap_or_default();
+                            match target.strip_prefix(&already) {
+                                Some(delta) if !delta.is_empty() => {
+                                    let delta = delta.to_string();
+                                    emitted.insert(seq, target);
+                                    emitted_total.push_str(&delta);
+                                    let chunk =
+                                        Chunk::text_delta(delta).with_data(json!({"seq": seq}));
+                                    if tx.send(Ok(chunk)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Some(_) => {}
+                                None => {
+                                    frozen.insert(seq);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        if let Ok(raw) = client
-            .request_raw("activity.list", None, Some(&json!({"limit": 6})))
-            .await
-        {
-            for row in activity_rows(&raw, send_ms) {
-                let key = (
-                    row.get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    row.get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                );
-                let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                activity_pending = matches!(
-                    status.to_ascii_lowercase().as_str(),
-                    "running" | "in_progress" | "pending" | "active" | "working" | "started"
-                );
-                if activities.insert(key) {
-                    changed = true;
-                    out.push(Chunk::new(ChunkKind::Activity).with_data(row));
+        if cycle % CHAT_ACTIVITY_EVERY == 1 {
+            if let Ok(raw) = client
+                .request_raw("activity.list", None, Some(&json!({"limit": 6})))
+                .await
+            {
+                for row in activity_rows(&raw, send_ms) {
+                    let key = (
+                        row.get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        row.get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    activity_pending = matches!(
+                        status.to_ascii_lowercase().as_str(),
+                        "running" | "in_progress" | "pending" | "active" | "working" | "started"
+                    );
+                    if activities.insert(key) {
+                        changed = true;
+                        let chunk = Chunk::new(ChunkKind::Activity).with_data(row);
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -2557,14 +2922,26 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
     if sent_final == 0 {
         match reply_from_raw(&send_raw, baseline) {
             Some((text, seq)) => {
-                out.extend(final_chunks(text, seq, &allowed_tools));
+                let already = emitted.get(&seq).cloned().unwrap_or_default();
+                for chunk in final_chunks_reconciled(text, seq, &allowed_tools, &already) {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                }
             }
-            None => out.push(
-                Chunk::new(ChunkKind::Error).with_data(json!({"error": "empty gateway reply"})),
-            ),
+            // Partial text already reached the client: close the turn
+            // with it instead of an error after visible content.
+            None if !emitted_total.is_empty() => {
+                let _ = tx.send(Ok(Chunk::final_text(emitted_total))).await;
+            }
+            None => {
+                let _ = tx
+                    .send(Ok(Chunk::new(ChunkKind::Error)
+                        .with_data(json!({"error": "empty gateway reply"}))))
+                    .await;
+            }
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -2705,9 +3082,55 @@ mod tests {
             &allowed,
         );
         assert!(none.is_empty());
-        let chunks = final_chunks(reply.to_string(), 7, &allowed);
+        let chunks = final_chunks_reconciled(reply.to_string(), 7, &allowed, "");
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[1].kind, ChunkKind::ToolCall);
+    }
+
+    #[test]
+    fn streamable_prefix_holds_back_tool_fence() {
+        let allowed = vec!["click".to_string()];
+        assert_eq!(
+            streamable_prefix("Vou clicar agora", &allowed),
+            "Vou clicar agora"
+        );
+        assert_eq!(streamable_prefix("Vou clicar ", &allowed), "Vou clicar");
+        assert_eq!(
+            streamable_prefix("Vou clicar.\n``", &allowed),
+            "Vou clicar."
+        );
+        assert_eq!(
+            streamable_prefix("Vou clicar.\n```tool_ca", &allowed),
+            "Vou clicar."
+        );
+        assert_eq!(
+            streamable_prefix(
+                "Vou clicar.\n```tool_calls\n[{\"name\":\"click\"}]\n```",
+                &allowed
+            ),
+            "Vou clicar."
+        );
+        // A code fence that is not tool_calls is released once disambiguated.
+        assert_eq!(
+            streamable_prefix("Veja:\n```rust\nfn main() {}", &allowed),
+            "Veja:\n```rust\nfn main() {}"
+        );
+        assert_eq!(streamable_prefix("  oi  ", &[]), "  oi");
+    }
+
+    #[test]
+    fn final_chunks_reconcile_streamed_prefix() {
+        let allowed = vec!["click".to_string()];
+        let reply = "Vou clicar.\n```tool_calls\n[{\"name\":\"click\",\"arguments\":{}}]\n```";
+        // Everything already streamed: no duplicate delta, calls + final.
+        let chunks = final_chunks_reconciled(reply.to_string(), 7, &allowed, "Vou clicar.");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].kind, ChunkKind::ToolCall);
+        assert_eq!(chunks[1].kind, ChunkKind::Final);
+        // Partial prefix streamed: only the suffix delta follows.
+        let chunks = final_chunks_reconciled(reply.to_string(), 7, &allowed, "Vou");
+        assert_eq!(chunks[0].kind, ChunkKind::TextDelta);
+        assert_eq!(chunks[0].text, " clicar.");
     }
 
     #[test]
