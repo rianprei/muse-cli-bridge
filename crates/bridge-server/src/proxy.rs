@@ -300,6 +300,31 @@ pub struct ReplayCapture {
     pub body: Value,
 }
 
+/// Replay bodies must never persist screenshots: image payloads
+/// (image_url parts, data_base64 fields, data: URIs anywhere) are
+/// replaced with a marker before anything touches disk.
+pub fn sanitize_replay_body(body: &Value) -> Value {
+    match body {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let value = if matches!(key.as_str(), "image_url" | "data_base64") {
+                        json!("[image redacted]")
+                    } else {
+                        sanitize_replay_body(value)
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_replay_body).collect()),
+        Value::String(text) if text.starts_with("data:image/") => {
+            Value::String("[image redacted]".to_string())
+        }
+        other => other.clone(),
+    }
+}
+
 fn safe_flow_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -390,7 +415,7 @@ impl ProxyState {
         let capture = ReplayCapture {
             method: method.to_string(),
             path: path.to_string(),
-            body: body.clone(),
+            body: sanitize_replay_body(body),
         };
         let Ok(text) = serde_json::to_string(&capture) else {
             return;
@@ -599,6 +624,21 @@ mod tests {
             on.load_replay("../etc/passwd").is_none(),
             "path traversal refused"
         );
+        on.capture_replay(
+            "img123",
+            "POST",
+            "/v1/chat/completions",
+            &json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "olha"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,SECRETSHOT"}},
+                {"type": "image", "data_base64": "SECRETSHOT2", "mime_type": "image/jpeg"}
+            ]}]}),
+        );
+        let loaded = on.load_replay("img123").expect("captured");
+        let text = loaded.body.to_string();
+        assert!(!text.contains("SECRETSHOT"), "replay leaked image: {text}");
+        assert!(text.contains("[image redacted]"));
+        assert!(text.contains("olha"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

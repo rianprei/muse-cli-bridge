@@ -48,6 +48,11 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const CHAT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
 const CHAT_STREAM_INTERVAL: Duration = Duration::from_millis(400);
 const CHAT_STREAM_IDLE: Duration = Duration::from_secs(6);
+/// Tool-using brain turns run device actions between text fragments;
+/// a 6s quiet gap there is normal work, not a finished reply.
+const CHAT_STREAM_IDLE_TOOLS: Duration = Duration::from_secs(90);
+/// Decoded screenshot cap (DeskDive sends <=1024px JPEG q85).
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONNECT_ATTEMPTS: usize = WAKE_DELAYS_S.len() + 1;
 const MAX_WAKE_ATTEMPTS: usize = MAX_CONNECT_ATTEMPTS;
 
@@ -989,9 +994,95 @@ fn substitute_path_params(
     }
     (path, query)
 }
+/// Clean one error fragment: strip controls, redact long opaque tokens
+/// (base64/keys can ride inside a validation message), cap length.
+fn clean_error_fragment(text: &str, cap: usize) -> String {
+    let stripped: String = text.chars().filter(|c| !c.is_control()).collect();
+    let redacted: Vec<String> = stripped
+        .split_whitespace()
+        .map(|word| {
+            let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if core.len() >= 40
+                && core
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+            {
+                "<redacted>".to_string()
+            } else {
+                word.to_string()
+            }
+        })
+        .collect();
+    redacted
+        .join(" ")
+        .chars()
+        .take(cap)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// FastAPI-style 422 detail: [{loc:[...], msg, type, input}] or a plain
+/// string, at top level or nested under `error`. Only loc/msg/type are
+/// surfaced; `input` (which can carry the rejected payload, e.g. a
+/// screenshot) is never included.
+fn validation_detail(parsed: &Value) -> String {
+    let detail = parsed
+        .get("detail")
+        .or_else(|| parsed.get("error").and_then(|e| e.get("detail")));
+    match detail {
+        Some(Value::String(text)) => clean_error_fragment(text, 240),
+        Some(Value::Array(items)) => items
+            .iter()
+            .take(6)
+            .filter_map(|item| {
+                let loc = item
+                    .get("loc")
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .map(|part| match part {
+                                Value::String(s) => clean_error_fragment(s, 40),
+                                Value::Number(n) => n.to_string(),
+                                _ => "?".to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .unwrap_or_default();
+                let msg = item
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .map(|m| clean_error_fragment(m, 160))
+                    .unwrap_or_default();
+                let kind = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(|t| clean_error_fragment(t, 60))
+                    .unwrap_or_default();
+                if loc.is_empty() && msg.is_empty() {
+                    None
+                } else {
+                    Some(format!("{loc}: {msg} ({kind})"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        _ => String::new(),
+    }
+}
+
 fn gateway_error_detail(raw: &[u8]) -> String {
     let Ok(parsed) = serde_json::from_slice::<Value>(raw) else {
-        return String::new();
+        // Axum-style plain-text deserialize errors (422): surface the
+        // sanitized text; it names the missing/invalid field.
+        let text = clean_error_fragment(&String::from_utf8_lossy(raw), 300);
+        return if text.is_empty() {
+            String::new()
+        } else {
+            format!(" detail=[{text}]")
+        };
     };
     let error = parsed.get("error").cloned().unwrap_or(Value::Null);
     let (code, message) = match &error {
@@ -1002,21 +1093,20 @@ fn gateway_error_detail(raw: &[u8]) -> String {
         Value::String(text) => ("", text.as_str()),
         _ => ("", ""),
     };
-    let clean = |text: &str| -> String {
-        text.chars()
-            .filter(|c| !c.is_control())
-            .take(160)
-            .collect::<String>()
-            .trim()
-            .to_string()
-    };
-    let (code, message) = (clean(code), clean(message));
-    match (code.is_empty(), message.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => format!(" code={code}"),
-        (true, false) => format!(" message={message}"),
-        (false, false) => format!(" code={code} message={message}"),
+    let code = clean_error_fragment(code, 80);
+    let message = clean_error_fragment(message, 160);
+    let detail = validation_detail(&parsed);
+    let mut out = String::new();
+    if !code.is_empty() {
+        out.push_str(&format!(" code={code}"));
     }
+    if !message.is_empty() {
+        out.push_str(&format!(" message={message}"));
+    }
+    if !detail.is_empty() {
+        out.push_str(&format!(" detail=[{detail}]"));
+    }
+    out
 }
 fn json_body(raw: &[u8]) -> Result<Value, String> {
     if raw.is_empty() {
@@ -1240,25 +1330,170 @@ fn prompt_from(req: &ChatRequest) -> String {
     }
     String::new()
 }
-/// Render one message content value as prompt text. Image parts cannot be
-/// uploaded through chat.send, so they become an explicit placeholder.
-fn render_content(content: Option<&Value>) -> String {
+/// One validated screenshot ready for the gateway `image` chat item
+/// ({type:image, mime_type, data_base64}; live-proven 2026-12-25).
+#[derive(Debug, Clone, PartialEq)]
+struct AttachedImage {
+    mime_type: String,
+    data_base64: String,
+    bytes: usize,
+}
+
+fn is_image_part(obj: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("image_url") | Some("image") | Some("input_image")
+    )
+}
+
+fn count_image_parts(content: Option<&Value>) -> usize {
+    match content {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|part| match part {
+                Value::Object(obj) if is_image_part(obj) => 1,
+                Value::Object(obj) => count_image_parts(obj.get("content")),
+                _ => 0,
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Raw (mime, base64) candidate from one image part: OpenAI image_url
+/// data-URI, Anthropic source{media_type,data}, or data_base64 field.
+fn image_part_payload(obj: &serde_json::Map<String, Value>) -> Option<(String, String)> {
+    if let Some(source) = obj.get("source").and_then(Value::as_object) {
+        let mime = source
+            .get("media_type")
+            .and_then(Value::as_str)
+            .unwrap_or("image/jpeg");
+        if let Some(data) = source.get("data").and_then(Value::as_str) {
+            return Some((mime.to_string(), data.to_string()));
+        }
+    }
+    if let Some(data) = obj.get("data_base64").and_then(Value::as_str) {
+        let mime = obj
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or("image/jpeg");
+        return Some((mime.to_string(), data.to_string()));
+    }
+    let url = obj
+        .get("image_url")
+        .and_then(|v| v.get("url").and_then(Value::as_str).or_else(|| v.as_str()))
+        .or_else(|| obj.get("url").and_then(Value::as_str))?;
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("image/jpeg");
+    if !meta.contains("base64") {
+        return None;
+    }
+    Some((mime.to_string(), data.to_string()))
+}
+
+fn validate_image(mime: &str, data_base64: &str) -> Result<AttachedImage, String> {
+    use base64::Engine as _;
+    let mime = mime.trim().to_ascii_lowercase();
+    if !matches!(
+        mime.as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) {
+        return Err(format!("unsupported image mime {mime}"));
+    }
+    let compact: String = data_base64.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() > MAX_IMAGE_BYTES * 4 / 3 + 1024 {
+        return Err("image exceeds size cap".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .map_err(|_| "image is not valid base64".to_string())?;
+    if bytes.len() > MAX_IMAGE_BYTES || bytes.len() < 12 {
+        return Err("image size out of range".to_string());
+    }
+    let magic_ok = match mime.as_str() {
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/webp" => bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
+        "image/gif" => bytes.starts_with(b"GIF8"),
+        _ => false,
+    };
+    if !magic_ok {
+        return Err(format!("image bytes do not match {mime}"));
+    }
+    Ok(AttachedImage {
+        mime_type: mime,
+        bytes: bytes.len(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })
+}
+
+/// Latest valid image part in the request (DeskDive: one screenshot
+/// per turn). Err carries a short reason when an image was present
+/// but unusable, so the prompt can say so instead of guessing.
+fn extract_latest_image(req: &ChatRequest) -> Result<Option<AttachedImage>, String> {
+    fn scan(content: Option<&Value>) -> Option<Result<AttachedImage, String>> {
+        let Some(Value::Array(parts)) = content else {
+            return None;
+        };
+        for part in parts.iter().rev() {
+            let Value::Object(obj) = part else { continue };
+            if is_image_part(obj) {
+                return Some(match image_part_payload(obj) {
+                    Some((mime, data)) => validate_image(&mime, &data),
+                    None => Err("image part has no data-URI payload".to_string()),
+                });
+            }
+            if let Some(found) = scan(obj.get("content")) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    for message in req.messages.iter().rev() {
+        if let Some(found) = scan(message.get("content")) {
+            return found.map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Render state so only the most recent screenshot is described as
+/// attached; older ones in history are explicitly not attached.
+struct RenderState {
+    image_total: usize,
+    image_seen: usize,
+    image_attached: bool,
+}
+
+/// Render one message content value as prompt text.
+fn render_content(content: Option<&Value>, state: &mut RenderState) -> String {
     match content {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
             .filter_map(|part| match part {
                 Value::String(text) => Some(text.clone()),
+                Value::Object(obj) if is_image_part(obj) => {
+                    state.image_seen += 1;
+                    if state.image_attached && state.image_seen == state.image_total {
+                        Some(
+                            "[screenshot attached to this chat as an image item: look at it before deciding]"
+                                .to_string(),
+                        )
+                    } else {
+                        Some(
+                            "[screenshot image not attached to this chat; only the most recent screenshot is attached]"
+                                .to_string(),
+                        )
+                    }
+                }
                 Value::Object(obj) => match obj.get("type").and_then(Value::as_str) {
                     Some("text") => obj.get("text").and_then(Value::as_str).map(str::to_string),
-                    Some("image_url") | Some("image") | Some("input_image") => Some(
-                        "[screenshot image not attached to this chat; capture the screen with your own device tools if you need to see it]"
-                            .to_string(),
-                    ),
                     Some("tool_result") => Some(format!(
                         "[tool result {}] {}",
                         obj.get("tool_use_id").and_then(Value::as_str).unwrap_or(""),
-                        render_content(obj.get("content"))
+                        render_content(obj.get("content"), state)
                     )),
                     _ => obj.get("text").and_then(Value::as_str).map(str::to_string),
                 },
@@ -1288,7 +1523,7 @@ fn tool_names(req: &ChatRequest) -> Vec<String> {
 /// Full prompt for tool-using clients (DeskDive brain): system, history,
 /// tool schemas and an exact reply contract the bridge can parse back
 /// into OpenAI tool_calls. Plain single-user chats keep the raw prompt.
-fn render_prompt(req: &ChatRequest) -> String {
+fn render_prompt(req: &ChatRequest, image_attached: bool) -> String {
     let tools = req.tools.as_deref().unwrap_or_default();
     if tools.is_empty() && req.messages.len() <= 1 {
         return prompt_from(req);
@@ -1304,13 +1539,22 @@ fn render_prompt(req: &ChatRequest) -> String {
         }
     }
     out.push_str("\n## Conversation\n");
+    let mut state = RenderState {
+        image_total: req
+            .messages
+            .iter()
+            .map(|m| count_image_parts(m.get("content")))
+            .sum(),
+        image_seen: 0,
+        image_attached,
+    };
     for message in &req.messages {
         let role = message
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("user");
         out.push_str(&format!("\n### {role}\n"));
-        let text = render_content(message.get("content"));
+        let text = render_content(message.get("content"), &mut state);
         if !text.is_empty() {
             out.push_str(&text);
             out.push('\n');
@@ -1329,7 +1573,7 @@ fn render_prompt(req: &ChatRequest) -> String {
     }
     if !tools.is_empty() {
         out.push_str(
-            "\n## Reply format\nReply with plain text to speak or finish. To act, end your reply with exactly one fenced block and nothing after it:\n```tool_calls\n[{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":0.5,\"y\":0.5}}}}]\n```\nUse only the listed tools, with arguments matching their schemas. Coordinates are normalized [0,1]. Screenshot images are not attached to this chat: if you need to see the screen, capture it with your own device tools before deciding, and never guess a target position.\n",
+            "\n## Reply format\nReply with plain text to speak or finish. To act, end your reply with exactly one fenced block and nothing after it:\n```tool_calls\n[{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":0.5,\"y\":0.5}}}}]\n```\nUse only the listed tools, with arguments matching their schemas. Coordinates are normalized [0,1]. The most recent screenshot is attached to this chat as an image item: look at it before deciding, base coordinates on what it actually shows, and never guess a target position. If no screenshot is attached, say so instead of guessing.\n",
         );
     }
     out
@@ -2138,8 +2382,33 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
             None => None,
         },
     };
-    let prompt = apply_brain_persona(render_prompt(&req), dedicated_name.as_deref());
-    let mut body = json!({"items": [{"type": "text", "text": prompt}]});
+    // Vision: latest screenshot rides as a gateway image item
+    // ({type:image, mime_type, data_base64}); invalid images degrade
+    // to an explicit note, never a silent placeholder guess.
+    let (image, image_error) = match extract_latest_image(&req) {
+        Ok(image) => (image, None),
+        Err(err) => (None, Some(err)),
+    };
+    let mut prompt = render_prompt(&req, image.is_some());
+    if image.is_some() && !prompt.contains("screenshot attached") {
+        prompt.push_str(
+            "\n[screenshot attached to this chat as an image item: look at it before deciding]",
+        );
+    }
+    if let Some(err) = &image_error {
+        eprintln!("brain screenshot dropped: {err}");
+        prompt.push_str(&format!("\n[screenshot could not be attached: {err}]"));
+    }
+    let prompt = apply_brain_persona(prompt, dedicated_name.as_deref());
+    let mut items = vec![json!({"type": "text", "text": prompt})];
+    if let Some(image) = &image {
+        items.push(json!({
+            "type": "image",
+            "mime_type": image.mime_type,
+            "data_base64": image.data_base64,
+        }));
+    }
+    let mut body = json!({"items": items});
     let scope = match &effective_session_id {
         Some(id) => {
             body["session_id"] = json!(id);
@@ -2177,6 +2446,7 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
     let mut seen: HashMap<i64, String> = HashMap::new();
     let mut finished: HashSet<i64> = HashSet::new();
     let mut activities: HashSet<(String, String)> = HashSet::new();
+    let mut activity_pending = false;
     let deadline = Instant::now() + CHAT_POLL_TIMEOUT;
     let mut last_change = Instant::now();
     let mut sent_final = 0usize;
@@ -2229,6 +2499,11 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
                         .unwrap_or("")
                         .to_string(),
                 );
+                let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                activity_pending = matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "running" | "in_progress" | "pending" | "active" | "working" | "started"
+                );
                 if activities.insert(key) {
                     changed = true;
                     out.push(Chunk::new(ChunkKind::Activity).with_data(row));
@@ -2241,7 +2516,12 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
         if sent_final > 0 {
             break;
         }
-        if !seen.is_empty() && last_change.elapsed() >= CHAT_STREAM_IDLE {
+        let idle_limit = if allowed_tools.is_empty() {
+            CHAT_STREAM_IDLE
+        } else {
+            CHAT_STREAM_IDLE_TOOLS
+        };
+        if !seen.is_empty() && !activity_pending && last_change.elapsed() >= idle_limit {
             break;
         }
     }
@@ -2292,7 +2572,7 @@ mod tests {
     }
 
     #[test]
-    fn brain_prompt_renders_system_tools_history_and_image_placeholder() {
+    fn brain_prompt_renders_system_tools_history_and_attached_image() {
         let mut req = ChatRequest::new(vec![
             json!({"role": "system", "content": "be brief"}),
             json!({"role": "user", "content": [
@@ -2304,10 +2584,12 @@ mod tests {
         req.tools = Some(vec![json!({"type": "function", "function": {
             "name": "click", "description": "click", "parameters": {"type": "object"}
         }})]);
-        let prompt = render_prompt(&req);
+        let prompt = render_prompt(&req, true);
         assert!(prompt.contains("be brief"));
         assert!(prompt.contains("click ok"));
-        assert!(prompt.contains("screenshot image not attached"));
+        assert!(prompt.contains("screenshot attached to this chat as an image item"));
+        assert!(!prompt.contains("screenshot image not attached"));
+        assert!(render_prompt(&req, false).contains("screenshot image not attached"));
         assert!(!prompt.contains("base64,AAAA"));
         assert!(prompt.contains("result for tool call call_1"));
         assert!(prompt.contains("```tool_calls"));
@@ -2315,9 +2597,43 @@ mod tests {
     }
 
     #[test]
+    fn latest_image_extracted_validated_and_rejected_when_bad() {
+        use base64::Engine as _;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend_from_slice(&[0u8; 32]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        let req = ChatRequest::new(vec![
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "olha"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}}
+            ]}),
+        ]);
+        let image = extract_latest_image(&req).unwrap().expect("image");
+        assert_eq!(image.mime_type, "image/jpeg");
+        assert_eq!(image.bytes, jpeg.len());
+        assert_eq!(image.data_base64, b64);
+        // Wrong magic for the declared mime is refused, not attached.
+        let bad = ChatRequest::new(vec![json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
+        ]})]);
+        assert!(extract_latest_image(&bad).is_err());
+        // No image at all is a clean None.
+        let none = ChatRequest::user_prompt("oi");
+        assert_eq!(extract_latest_image(&none).unwrap(), None);
+        // Anthropic source shape also extracts.
+        let anthropic = ChatRequest::new(vec![json!({"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}}
+        ]})]);
+        assert!(extract_latest_image(&anthropic).unwrap().is_some());
+    }
+
+    #[test]
     fn plain_single_user_prompt_is_unchanged() {
         let req = ChatRequest::user_prompt("pong?");
-        assert_eq!(render_prompt(&req), "pong?");
+        assert_eq!(render_prompt(&req, false), "pong?");
     }
 
     #[test]
@@ -2460,8 +2776,23 @@ mod tests {
             gateway_error_detail(raw),
             " code=invalid_params message=`method` must be `/api/session/start`"
         );
-        assert_eq!(gateway_error_detail(b"not json"), "");
+        assert_eq!(gateway_error_detail(b"not json"), " detail=[not json]");
+        assert_eq!(gateway_error_detail(b""), "");
         assert_eq!(gateway_error_detail(br#"{"ok":true}"#), "");
+    }
+
+    #[test]
+    fn gateway_error_detail_surfaces_422_loc_msg_without_input() {
+        let raw = br#"{"detail":[{"loc":["body","content"],"msg":"Field required","type":"missing","input":{"data":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},{"loc":["body","items",0,"type"],"msg":"Input should be 'text'","type":"literal_error","input":"image"}]}"#;
+        let detail = gateway_error_detail(raw);
+        assert!(
+            detail.contains("body.content: Field required (missing)"),
+            "{detail}"
+        );
+        assert!(detail.contains("body.items.0.type"), "{detail}");
+        assert!(!detail.contains("AAAA"), "{detail}");
+        let plain = gateway_error_detail(br#"{"detail":"path not allowed"}"#);
+        assert_eq!(plain, " detail=[path not allowed]");
     }
 
     #[test]
