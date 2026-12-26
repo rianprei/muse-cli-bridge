@@ -100,16 +100,34 @@ impl<E: Engine + 'static> TuiBridge<E> {
             "voice" => ("voice.active_voice", json!({})),
             "peers" => ("peers.status", json!({})),
             "unread" => ("chat.unread_count", json!({})),
-            "session_start" => ("session.start", json!({})),
+            "session_start" => (
+                "session.start",
+                json!({"method": "/api/session/start", "params": {"origin": "side_chat", "lifecycle": "persistent", "title": params.get("title").cloned().unwrap_or(json!(""))}}),
+            ),
             "session_rename" => (
                 "session.rename",
-                json!({"session_id": sid, "name": params.get("name").cloned().unwrap_or(Value::Null)}),
+                json!({"session_id": sid, "title": params.get("name").cloned().unwrap_or(Value::Null)}),
             ),
-            "session_pin" => ("session.pin", json!({"session_id": sid})),
-            "session_unpin" => ("session.unpin", json!({"session_id": sid})),
-            "session_archive" => ("session.archive", json!({"session_id": sid})),
-            "session_unarchive" => ("session.unarchive", json!({"session_id": sid})),
-            "session_delete" => ("session.delete", json!({"session_id": sid})),
+            "session_pin" => (
+                "session.pin",
+                json!({"method": "/api/session/pin", "session_id": sid}),
+            ),
+            "session_unpin" => (
+                "session.unpin",
+                json!({"method": "/api/session/unpin", "session_id": sid}),
+            ),
+            "session_archive" => (
+                "session.archive",
+                json!({"method": "/api/session/archive", "session_id": sid}),
+            ),
+            "session_unarchive" => (
+                "session.unarchive",
+                json!({"method": "/api/session/unarchive", "session_id": sid}),
+            ),
+            "session_delete" => (
+                "session.delete",
+                json!({"method": "/api/session/delete", "session_id": sid}),
+            ),
             "feed_react" => (
                 "feed.unit.reaction",
                 json!({"unit_id": params.get("unit").cloned().unwrap_or(Value::Null), "reaction": params.get("reaction").cloned().unwrap_or(Value::Null)}),
@@ -129,13 +147,28 @@ impl<E: Engine + 'static> TuiBridge<E> {
             "session_op" => match params.get("op").and_then(|v| v.as_str()).unwrap_or("") {
                 "rename" => (
                     "session.rename",
-                    json!({"session_id": sid, "name": params.get("name").cloned().unwrap_or(Value::Null)}),
+                    json!({"session_id": sid, "title": params.get("name").cloned().unwrap_or(Value::Null)}),
                 ),
-                "pin" => ("session.pin", json!({"session_id": sid})),
-                "unpin" => ("session.unpin", json!({"session_id": sid})),
-                "archive" => ("session.archive", json!({"session_id": sid})),
-                "unarchive" => ("session.unarchive", json!({"session_id": sid})),
-                "delete" => ("session.delete", json!({"session_id": sid})),
+                "pin" => (
+                    "session.pin",
+                    json!({"method": "/api/session/pin", "session_id": sid}),
+                ),
+                "unpin" => (
+                    "session.unpin",
+                    json!({"method": "/api/session/unpin", "session_id": sid}),
+                ),
+                "archive" => (
+                    "session.archive",
+                    json!({"method": "/api/session/archive", "session_id": sid}),
+                ),
+                "unarchive" => (
+                    "session.unarchive",
+                    json!({"method": "/api/session/unarchive", "session_id": sid}),
+                ),
+                "delete" => (
+                    "session.delete",
+                    json!({"method": "/api/session/delete", "session_id": sid}),
+                ),
                 _ => return None,
             },
             _ => return None,

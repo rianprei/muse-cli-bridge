@@ -809,11 +809,8 @@ impl GatewayConnection {
     ) -> Result<i64, String> {
         let real = real_method(method);
         let route = route_for(real).ok_or_else(|| "unknown_route".to_string())?;
-        let (mut path, query) = substitute_path_params(
-            route.path.clone().unwrap_or_default(),
-            body,
-            query.cloned(),
-        );
+        let (mut path, query) =
+            substitute_path_params(route.path.clone().unwrap_or_default(), body, query.cloned());
         if let Some(query) = &query {
             let qs = query_string(query);
             if !qs.is_empty() {
@@ -2004,6 +2001,38 @@ fn brain_session_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// session.start envelope (live-proven shape): {method, params}.
+/// The gateway validates params origin/lifecycle; title adoption in
+/// resolve_brain_session covers gateways that reject creation here.
+fn brain_session_start_body(name: &str) -> Value {
+    json!({
+        "method": "/api/session/start",
+        "params": {"origin": "side_chat", "lifecycle": "persistent", "title": name}
+    })
+}
+
+/// Find a non-primary, unarchived session by exact title in a
+/// sessions.list reply ({sessions:[...]} or {result:{sessions:[...]}}).
+fn find_session_by_title(list_reply: &Value, name: &str) -> Option<String> {
+    let sessions = list_reply
+        .get("sessions")
+        .or_else(|| list_reply.get("result").and_then(|r| r.get("sessions")))
+        .and_then(Value::as_array)?;
+    sessions.iter().find_map(|session| {
+        let title = session.get("title").and_then(Value::as_str)?.trim();
+        if !title.eq_ignore_ascii_case(name.trim())
+            || session.get("is_primary").and_then(Value::as_bool) == Some(true)
+            || session.get("archived").and_then(Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        session
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+}
+
 async fn resolve_brain_session(client: &NoiseClient, name: &str) -> Result<String, String> {
     // Serialize first-time creation so parallel brain requests cannot
     // each create (and persist over) a different dedicated session.
@@ -2012,23 +2041,38 @@ async fn resolve_brain_session(client: &NoiseClient, name: &str) -> Result<Strin
     if let Some(id) = read_persisted_brain_session(&path) {
         return Ok(id);
     }
-    let raw = client
-        .request_raw("session.start", Some(&json!({})), None)
+    // Adopt an existing session titled exactly like the brain (e.g. a
+    // side chat created for it) before trying to create one.
+    if let Ok(raw) = client
+        .request_raw("sessions.list", Some(&json!({})), None)
         .await
-        .map_err(|err| format!("session.start failed: {err}"))?;
+    {
+        if let Ok(parsed) = json_body(&raw) {
+            let result = parsed.get("result").cloned().unwrap_or(parsed);
+            if let Some(id) = find_session_by_title(&result, name) {
+                persist_brain_session(&path, name, &id)?;
+                return Ok(id);
+            }
+        }
+    }
+    let raw = client
+        .request_raw("session.start", Some(&brain_session_start_body(name)), None)
+        .await
+        .map_err(|err| {
+            format!(
+                "session.start failed: {err}; create a side chat titled '{name}' and retry to adopt it"
+            )
+        })?;
     let parsed = json_body(&raw).map_err(|err| format!("session.start failed: {err}"))?;
     if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
-        // Error code only (never values/secrets) so the journal is useful.
-        let code = ["error", "code", "status"]
-            .iter()
-            .find_map(|k| parsed.get(k).and_then(Value::as_str))
-            .unwrap_or("ok=false");
-        return Err(format!("session.start failed: gateway error {code}"));
+        let detail = gateway_error_detail(&raw);
+        return Err(format!(
+            "session.start failed: gateway error{detail}; create a side chat titled '{name}' and retry to adopt it"
+        ));
     }
     let session_id = match extract_session_id(&parsed) {
         Some(id) => id,
         None => {
-            // Key names only, to diagnose an unexpected reply shape.
             let keys: Vec<&str> = parsed
                 .as_object()
                 .map(|o| o.keys().map(String::as_str).collect())
@@ -2045,6 +2089,7 @@ async fn resolve_brain_session(client: &NoiseClient, name: &str) -> Result<Strin
     };
     persist_brain_session(&path, name, &session_id)?;
     // Naming is best-effort; the persisted id is what routes requests.
+    // Live shape: {session_id, title} (name -> 400).
     let _ = client
         .request_raw(
             "session.rename",
@@ -2460,6 +2505,23 @@ mod tests {
         assert_eq!(mode, 0o600);
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(read_persisted_brain_session(&path), None);
+    }
+
+    #[test]
+    fn brain_session_adopts_existing_title_and_start_envelope() {
+        let list = json!({"sessions": [
+            {"session_id": "primary-1", "title": "DeskDive", "is_primary": true},
+            {"session_id": "arch-1", "title": "DeskDive", "archived": true},
+            {"session_id": "side-1", "title": "deskdive", "is_primary": false}
+        ]});
+        assert_eq!(
+            find_session_by_title(&list, "DeskDive").as_deref(),
+            Some("side-1")
+        );
+        assert_eq!(find_session_by_title(&list, "Other"), None);
+        let body = brain_session_start_body("DeskDive");
+        assert_eq!(body["method"], "/api/session/start");
+        assert_eq!(body["params"]["title"], "DeskDive");
     }
 
     #[test]
