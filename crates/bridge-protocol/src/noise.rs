@@ -874,6 +874,7 @@ impl GatewayConnection {
         let mut status: Option<i32> = None;
         let mut done = false;
         let mut chunks: Vec<u8> = Vec::new();
+        let mut error_body: Vec<u8> = Vec::new();
         while !done && Instant::now() < deadline {
             let frame = self.read_service_frame(deadline).await?;
             if frame.stream_id != stream_id {
@@ -884,12 +885,16 @@ impl GatewayConnection {
                     status = Some(resp.status);
                     if (200..300).contains(&resp.status) {
                         chunks.extend_from_slice(&resp.body);
+                    } else if error_body.len() < 2048 {
+                        error_body.extend_from_slice(&resp.body);
                     }
                     done = resp.end_body;
                 }
                 Some(service_frame::Kind::BodyChunk(chunk)) if status.is_some() => {
                     if status.is_some_and(|s| (200..300).contains(&s)) {
                         chunks.extend_from_slice(&chunk.data);
+                    } else if error_body.len() < 2048 {
+                        error_body.extend_from_slice(&chunk.data);
                     }
                     done = chunk.end_body;
                 }
@@ -899,7 +904,10 @@ impl GatewayConnection {
         }
         match status {
             None => Err("gateway response timed out".into()),
-            Some(s) if !(200..300).contains(&s) => Err(format!("gateway status={s}")),
+            Some(s) if !(200..300).contains(&s) => Err(format!(
+                "gateway status={s}{}",
+                gateway_error_detail(&error_body)
+            )),
             Some(_) if !done => Err("gateway response timed out".into()),
             Some(_) => Ok(chunks),
         }
@@ -955,6 +963,38 @@ pub fn safe_seq(value: Option<&Value>) -> i64 {
             .filter(|i| *i >= 0)
             .unwrap_or(0),
         _ => 0,
+    }
+}
+/// Sanitized gateway error detail: " code=<code> message=<message>"
+/// from {"error":{"code":..,"message":..}} bodies, truncated and
+/// control-stripped. Empty when the body carries no usable error.
+fn gateway_error_detail(raw: &[u8]) -> String {
+    let Ok(parsed) = serde_json::from_slice::<Value>(raw) else {
+        return String::new();
+    };
+    let error = parsed.get("error").cloned().unwrap_or(Value::Null);
+    let (code, message) = match &error {
+        Value::Object(_) => (
+            error.get("code").and_then(Value::as_str).unwrap_or(""),
+            error.get("message").and_then(Value::as_str).unwrap_or(""),
+        ),
+        Value::String(text) => ("", text.as_str()),
+        _ => ("", ""),
+    };
+    let clean = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let (code, message) = (clean(code), clean(message));
+    match (code.is_empty(), message.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!(" code={code}"),
+        (true, false) => format!(" message={message}"),
+        (false, false) => format!(" code={code} message={message}"),
     }
 }
 fn json_body(raw: &[u8]) -> Result<Value, String> {
@@ -1984,7 +2024,7 @@ async fn resolve_brain_session(client: &NoiseClient, name: &str) -> Result<Strin
     let _ = client
         .request_raw(
             "session.rename",
-            Some(&json!({"session_id": session_id, "name": name})),
+            Some(&json!({"session_id": session_id, "title": name})),
             None,
         )
         .await;
@@ -2325,6 +2365,17 @@ mod tests {
         assert_eq!(logical_route("chat.send"), Some("chat.stream"));
         assert_eq!(service_id("daemon"), Some(0));
         assert_eq!(service_id("yolk"), Some(5));
+    }
+
+    #[test]
+    fn gateway_error_detail_extracts_code_and_message() {
+        let raw = br#"{"ok":false,"error":{"code":"invalid_params","message":"`method` must be `/api/session/start`"}}"#;
+        assert_eq!(
+            gateway_error_detail(raw),
+            " code=invalid_params message=`method` must be `/api/session/start`"
+        );
+        assert_eq!(gateway_error_detail(b"not json"), "");
+        assert_eq!(gateway_error_detail(br#"{"ok":true}"#), "");
     }
 
     #[test]

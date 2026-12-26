@@ -1326,27 +1326,27 @@
  {
   "method": "session.start",
   "http": "POST",
-  "path": "/session/start"
+  "path": "/api/session/start"
  },
  {
   "method": "session.archive",
   "http": "POST",
-  "path": "/session/archive"
+  "path": "/api/session/archive"
  },
  {
   "method": "session.unarchive",
   "http": "POST",
-  "path": "/session/unarchive"
+  "path": "/api/session/unarchive"
  },
  {
   "method": "session.pin",
   "http": "POST",
-  "path": "/session/pin"
+  "path": "/api/session/pin"
  },
  {
   "method": "session.unpin",
   "http": "POST",
-  "path": "/session/unpin"
+  "path": "/api/session/unpin"
  },
  {
   "method": "session.rename",
@@ -1356,7 +1356,7 @@
  {
   "method": "session.delete",
   "http": "POST",
-  "path": "/session/delete"
+  "path": "/api/session/delete"
  },
  {
   "method": "chat.unread_count",
