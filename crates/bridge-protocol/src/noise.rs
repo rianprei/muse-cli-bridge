@@ -46,6 +46,9 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WAKE_POST_TIMEOUT: Duration = Duration::from_secs(8);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const CHAT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+/// chat.stream exchange waits for the whole agent turn (vision +
+/// tools can exceed the 30s default route timeout).
+const CHAT_SEND_TIMEOUT_MS: u64 = 240_000;
 const CHAT_STREAM_INTERVAL: Duration = Duration::from_millis(400);
 const CHAT_STREAM_IDLE: Duration = Duration::from_secs(6);
 /// Tool-using brain turns run device actions between text fragments;
@@ -935,9 +938,13 @@ impl GatewayConnection {
     ) -> Result<Vec<u8>, String> {
         let real = real_method(method);
         let route = route_for(real);
-        let timeout_ms = route
-            .and_then(|r| r.request_timeout_ms)
-            .unwrap_or((DEFAULT_TIMEOUT_S * 1000.0) as u64);
+        let timeout_ms = if real == "chat.stream" {
+            CHAT_SEND_TIMEOUT_MS
+        } else {
+            route
+                .and_then(|r| r.request_timeout_ms)
+                .unwrap_or((DEFAULT_TIMEOUT_S * 1000.0) as u64)
+        };
         let (body, query) = if route.and_then(|r| r.http.as_deref()) == Some("GET")
             && body.is_some()
             && query.is_none()
