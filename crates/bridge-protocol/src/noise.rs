@@ -1722,10 +1722,8 @@ fn final_chunks_reconciled(
     let mut chunks = Vec::new();
     let suffix = if emitted.is_empty() {
         clean.as_str()
-    } else if let Some(rest) = clean.strip_prefix(emitted) {
-        rest
     } else {
-        ""
+        clean.strip_prefix(emitted).unwrap_or_default()
     };
     if !suffix.is_empty() {
         chunks.push(Chunk::text_delta(suffix.to_string()));
