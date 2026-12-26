@@ -10,3 +10,12 @@ data/
 .DS_Store
 __pycache__/
 *.pyc
+
+# Local secrets/session state (never commit)
+cookies.txt
+config.toml
+session.json
+credentials.json
+id_rsa
+id_rsa.*
+*.pem
