@@ -13,6 +13,7 @@ pub mod automations;
 pub mod backend;
 pub mod http;
 pub mod mcp;
+pub mod proxy;
 pub mod sanitize;
 pub mod tools;
 pub mod types;
@@ -25,6 +26,7 @@ pub use http::{
     DEFAULT_BIND, DEFAULT_MODEL,
 };
 pub use mcp::{serve_mcp_stdio, McpServer, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
+pub use proxy::{FlowRecord, ProxyOptions, ProxyState};
 pub use sanitize::{is_secret_key, redact_text, sanitize};
 pub use tools::{
     build_tool_registry, tool_names, tool_specs, HookContext, HookPhase, Hooks, Tool, ToolBackend,

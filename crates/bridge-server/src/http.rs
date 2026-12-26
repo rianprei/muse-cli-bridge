@@ -4,8 +4,14 @@
 //! `127.0.0.1:8765`, optional `MUSE2API_ADMIN_KEY` auth on every route,
 //! fixed secret-free error bodies, SSE streaming and buffered replies.
 //! Bridge-anything: the admin key is stored only as a SHA-256 hash,
-//! scoped per route class (`models` / `chat`), and every request logs
-//! request id + method + path + status + duration (never values).
+//! scoped per route class (`models` / `chat` / `health`).
+//!
+//! mitmproxy-inspired proxy layer (see `proxy.rs` + `docs/proxy.md`):
+//! every request is a redacted flow (JSONL log + `GET /v1/proxy/flows`),
+//! `GET /health` / `GET /v1/health` expose metrics, brain concurrency
+//! is gated (queue with timeout, then a clear OpenAI-shaped 429), a
+//! total deadline bounds each brain request (504), and debug-only
+//! client replay lives at `POST /v1/proxy/replay/{flow_id}`.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -14,7 +20,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -24,6 +30,10 @@ use futures::stream;
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
 
+use crate::proxy::{
+    classify_error, dedicated_session_status, now_unix_ms, FlowCtx, FlowMeta, FlowRecord,
+    ProxyOptions, ProxyState, SharedFlowMeta,
+};
 use crate::types::{ChatEngine, ChatRequest, ChunkKind, ChunkStream, EngineError};
 
 pub const DEFAULT_MODEL: &str = "muse";
@@ -43,8 +53,10 @@ pub struct ServerState {
     engine: Arc<dyn ChatEngine>,
     /// SHA-256 of the admin key; the plaintext is never retained.
     admin_key_hash: Option<[u8; 32]>,
-    /// Route-class scopes granted to the key: `models`, `chat`.
+    /// Route-class scopes granted to the key: `models`, `chat`, `health`.
     admin_scopes: Vec<String>,
+    /// mitmproxy-style proxy state: options, metrics, flows, brain gate.
+    proxy: Arc<ProxyState>,
 }
 
 fn hash_key(key: &str) -> [u8; 32] {
@@ -54,11 +66,15 @@ fn hash_key(key: &str) -> [u8; 32] {
 
 fn parse_scopes(raw: Option<&str>) -> Vec<String> {
     match raw {
-        None => vec!["models".to_string(), "chat".to_string()],
+        None => vec![
+            "models".to_string(),
+            "chat".to_string(),
+            "health".to_string(),
+        ],
         Some(text) => text
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s == "models" || s == "chat")
+            .filter(|s| matches!(s.as_str(), "models" | "chat" | "health"))
             .collect(),
     }
 }
@@ -70,6 +86,7 @@ impl ServerState {
             engine,
             admin_key_hash: None,
             admin_scopes: parse_scopes(None),
+            proxy: Arc::new(ProxyState::new(ProxyOptions::default())),
         }
     }
 
@@ -87,7 +104,15 @@ impl ServerState {
             engine,
             admin_key_hash,
             admin_scopes: parse_scopes(scopes),
+            proxy: Arc::new(ProxyState::new(ProxyOptions::default())),
         }
+    }
+
+    /// Override proxy options (tests, explicit wiring). Production
+    /// `serve --http` gets them from the environment via `from_env`.
+    pub fn with_proxy_options(mut self, options: ProxyOptions) -> Self {
+        self.proxy = Arc::new(ProxyState::new(options));
+        self
     }
 
     /// Read `MUSE2API_ADMIN_KEY` once, at startup. Unset/empty = open.
@@ -98,6 +123,7 @@ impl ServerState {
             std::env::var(ADMIN_KEY_ENV).ok(),
             std::env::var(ADMIN_KEY_SCOPES_ENV).ok().as_deref(),
         )
+        .with_proxy_options(ProxyOptions::from_env())
     }
 
     pub fn auth_enabled(&self) -> bool {
@@ -117,6 +143,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
+        .route("/health", get(health))
+        .route("/v1/health", get(health))
+        .route("/v1/proxy/flows", get(list_flows))
+        .route("/v1/proxy/replay/{flow_id}", post(replay_flow))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
         .with_state(state)
@@ -179,13 +209,32 @@ fn unauthorized(path: &str) -> Response {
 
 fn required_scope(path: &str) -> Option<&'static str> {
     match path {
-        "/v1/models" => Some("models"),
+        "/v1/models" | "/v1/proxy/flows" => Some("models"),
         "/v1/chat/completions" | "/v1/messages" => Some("chat"),
+        "/health" | "/v1/health" => Some("health"),
+        _ if path.starts_with("/v1/proxy/replay/") => Some("chat"),
         _ => None,
     }
 }
 
-async fn auth_guard(State(state): State<ServerState>, request: Request, next: Next) -> Response {
+/// The `health` scope is its own grant; a `models` key (the DeskDive
+/// brain key already holds models+chat) may also read health, so
+/// existing `serve.env` scope lists keep working unchanged.
+fn scope_satisfied(granted: &[String], required: &str) -> bool {
+    granted.iter().any(|s| s == required)
+        || (required == "health" && granted.iter().any(|s| s == "models"))
+}
+
+/// Auth + flow middleware (mitmproxy flow lifecycle): assigns the flow
+/// id, enforces key/scopes, then wraps the response body so the flow is
+/// recorded exactly once when the body completes or the client drops
+/// it — streaming duration/tool-calls are therefore real, and the
+/// record holds metadata only (never body/prompt/key/cookie).
+async fn auth_guard(
+    State(state): State<ServerState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let started = std::time::Instant::now();
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
@@ -201,32 +250,122 @@ async fn auth_guard(State(state): State<ServerState>, request: Request, next: Ne
         })
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-    let mut response = match &state.admin_key_hash {
+    let content_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let meta: SharedFlowMeta = Arc::new(std::sync::Mutex::new(FlowMeta {
+        request_bytes: content_length,
+        ..FlowMeta::default()
+    }));
+    request.extensions_mut().insert(FlowCtx {
+        id: request_id.clone(),
+        meta: meta.clone(),
+    });
+    state.proxy.flow_started();
+    let response = match &state.admin_key_hash {
         None => next.run(request).await,
-        Some(hash) if authorized(request.headers(), hash) => {
-            match required_scope(&path) {
-                Some(scope) if !state.admin_scopes.iter().any(|s| s == scope) => (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": {"message": "scope not granted", "type": "invalid_request_error"}})),
-                )
-                    .into_response(),
-                _ => next.run(request).await,
-            }
-        }
+        Some(hash) if authorized(request.headers(), hash) => match required_scope(&path) {
+            Some(scope) if !scope_satisfied(&state.admin_scopes, scope) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": {"message": "scope not granted", "type": "invalid_request_error"}})),
+            )
+                .into_response(),
+            _ => next.run(request).await,
+        },
         Some(_) => unauthorized(&path),
     };
-    eprintln!(
-        "bridge http request_id={} method={} path={} status={} duration_ms={}",
-        request_id,
+    let (mut parts, body) = response.into_parts();
+    if let Ok(value) = header::HeaderValue::from_str(&request_id) {
+        parts.headers.insert("x-request-id", value.clone());
+        parts.headers.insert("x-flow-id", value);
+    }
+    let guard = FlowGuard {
+        proxy: state.proxy.clone(),
+        flow_id: request_id,
         method,
         path,
-        response.status().as_u16(),
-        started.elapsed().as_millis()
+        status: parts.status.as_u16(),
+        started,
+        meta,
+        response_bytes: 0,
+        recorded: false,
+    };
+    let counted = stream::unfold(
+        (body.into_data_stream(), guard),
+        |(mut inner, mut guard)| async move {
+            match inner.next().await {
+                Some(Ok(bytes)) => {
+                    guard.response_bytes += bytes.len() as u64;
+                    Some((Ok::<Bytes, std::io::Error>(bytes), (inner, guard)))
+                }
+                Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (inner, guard))),
+                None => {
+                    guard.record();
+                    None
+                }
+            }
+        },
     );
-    if let Ok(value) = header::HeaderValue::from_str(&request_id) {
-        response.headers_mut().insert("x-request-id", value);
+    Response::from_parts(parts, Body::from_stream(counted))
+}
+
+/// Records the flow once, on body completion or drop (disconnect).
+struct FlowGuard {
+    proxy: Arc<ProxyState>,
+    flow_id: String,
+    method: String,
+    path: String,
+    status: u16,
+    started: std::time::Instant,
+    meta: SharedFlowMeta,
+    response_bytes: u64,
+    recorded: bool,
+}
+
+impl FlowGuard {
+    fn record(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        let (model, tool_calls, request_bytes, stream_flag) = match self.meta.lock() {
+            Ok(m) => (m.model.clone(), m.tool_calls, m.request_bytes, m.stream),
+            Err(_) => (None, 0, None, None),
+        };
+        let error = classify_error(self.status).map(str::to_string);
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        eprintln!(
+            "bridge http request_id={} method={} path={} status={} duration_ms={} error={}",
+            self.flow_id,
+            self.method,
+            self.path,
+            self.status,
+            duration_ms,
+            error.as_deref().unwrap_or("-"),
+        );
+        self.proxy.record_flow(FlowRecord {
+            ts_unix_ms: now_unix_ms(),
+            flow_id: self.flow_id.clone(),
+            method: self.method.clone(),
+            path: self.path.clone(),
+            status: self.status,
+            duration_ms,
+            request_bytes,
+            response_bytes: self.response_bytes,
+            model,
+            tool_calls,
+            stream: stream_flag,
+            error,
+        });
     }
-    response
+}
+
+impl Drop for FlowGuard {
+    fn drop(&mut self) {
+        self.record();
+    }
 }
 
 // -- request translation ------------------------------------------------------
@@ -341,6 +480,14 @@ fn openai_error(status: StatusCode, message: &str, kind: &str) -> Response {
         .into_response()
 }
 
+fn openai_error_code(status: StatusCode, message: &str, kind: &str, code: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"message": message, "type": kind, "code": code}})),
+    )
+        .into_response()
+}
+
 fn anthropic_error(status: StatusCode, message: &str, kind: &str) -> Response {
     (
         status,
@@ -380,10 +527,280 @@ async fn models() -> Json<Value> {
     }))
 }
 
+// -- proxy: health, flows, replay, brain gate --------------------------------
+
+type BrainPermit = tokio::sync::OwnedSemaphorePermit;
+
+fn busy_response(anthropic: bool) -> Response {
+    let message = "brain busy: another request is in flight, retry shortly";
+    let mut response = if anthropic {
+        anthropic_error(StatusCode::TOO_MANY_REQUESTS, message, "rate_limit_error")
+    } else {
+        openai_error_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            message,
+            "rate_limit_error",
+            "brain_busy",
+        )
+    };
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+    response
+}
+
+fn timeout_response(anthropic: bool) -> Response {
+    let message = "brain timeout: total request deadline exceeded";
+    if anthropic {
+        anthropic_error(StatusCode::GATEWAY_TIMEOUT, message, "timeout_error")
+    } else {
+        openai_error_code(
+            StatusCode::GATEWAY_TIMEOUT,
+            message,
+            "server_error",
+            "brain_timeout",
+        )
+    }
+}
+
+/// Brain concurrency gate (DeskDive sends one request at a time):
+/// queue up to `queue_timeout`, then a clear 429 instead of piling
+/// onto the dedicated session. The permit is held for the whole
+/// response, including SSE streaming (moved into the stream state).
+async fn acquire_brain(state: &ServerState, anthropic: bool) -> Result<BrainPermit, Response> {
+    let gate = state.proxy.gate();
+    let queue = state.proxy.options().queue_timeout;
+    match tokio::time::timeout(queue, gate.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(busy_response(anthropic)),
+    }
+}
+
+/// Gate + engine start under the total deadline.
+async fn start_engine(
+    state: &ServerState,
+    req: ChatRequest,
+    deadline: tokio::time::Instant,
+    anthropic: bool,
+) -> Result<(BrainPermit, ChunkStream), Response> {
+    let permit = acquire_brain(state, anthropic).await?;
+    match tokio::time::timeout_at(deadline, state.engine.stream(req)).await {
+        Err(_) => Err(timeout_response(anthropic)),
+        Ok(Err(e)) => Err(if anthropic {
+            anthropic_error(status_of(e.status_code), e.safe_message(), "server_error")
+        } else {
+            openai_error(status_of(e.status_code), e.safe_message(), "server_error")
+        }),
+        Ok(Ok(chunks)) => Ok((permit, chunks)),
+    }
+}
+
+struct Collected {
+    text: String,
+    tool_calls: Vec<Value>,
+    usage: Option<Value>,
+    error: Option<EngineError>,
+    timed_out: bool,
+}
+
+async fn collect_chunks(
+    mut chunks: ChunkStream,
+    deadline: tokio::time::Instant,
+    meta: &SharedFlowMeta,
+) -> Collected {
+    let mut parts = String::new();
+    let mut final_text = String::new();
+    let mut usage: Option<Value> = None;
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut error: Option<EngineError> = None;
+    let mut timed_out = false;
+    loop {
+        match tokio::time::timeout_at(deadline, chunks.next()).await {
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(Err(e))) => {
+                error = Some(e);
+                break;
+            }
+            Ok(Some(Ok(chunk))) => match chunk.kind {
+                ChunkKind::TextDelta => parts.push_str(&chunk.text),
+                ChunkKind::Final => final_text = chunk.text,
+                ChunkKind::Usage => usage = Some(chunk.data),
+                ChunkKind::ToolCall => {
+                    let items = match chunk.data {
+                        Value::Array(items) => items,
+                        other => vec![other],
+                    };
+                    if let Ok(mut m) = meta.lock() {
+                        m.tool_calls += items.len();
+                    }
+                    tool_calls.extend(items);
+                }
+                ChunkKind::Error => error = Some(EngineError::internal()),
+                ChunkKind::Activity => {}
+            },
+        }
+    }
+    Collected {
+        text: if parts.is_empty() { final_text } else { parts },
+        tool_calls,
+        usage,
+        error,
+        timed_out,
+    }
+}
+
+fn openai_payload(model: &str, collected: Collected) -> Value {
+    let mut message = json!({"role": "assistant", "content": collected.text});
+    let mut finish = "stop";
+    if !collected.tool_calls.is_empty() {
+        message["tool_calls"] = Value::Array(collected.tool_calls);
+        finish = "tool_calls";
+    }
+    let mut payload = json!({
+        "id": completion_id(),
+        "object": "chat.completion",
+        "created": now_secs(),
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+    });
+    if let Some(usage) = collected.usage {
+        payload["usage"] = usage;
+    }
+    payload
+}
+
+fn note_flow(meta: &SharedFlowMeta, model: &str, stream: bool, request_bytes: usize) {
+    if let Ok(mut m) = meta.lock() {
+        m.model = Some(model.to_string());
+        m.stream = Some(stream);
+        m.request_bytes = Some(request_bytes as u64);
+    }
+}
+
+/// `GET /health` + `GET /v1/health`: uptime, totals, latency avg/p95,
+/// last classified error, dedicated-session indicator (configured +
+/// persisted, never the id), engine health and proxy options. Auth:
+/// `health` scope, or `models` for existing brain keys. The health
+/// flow itself is recorded after its body completes, so totals lag
+/// by the in-flight health request.
+async fn health(State(state): State<ServerState>) -> Response {
+    let engine_health =
+        tokio::time::timeout(std::time::Duration::from_secs(2), state.engine.health()).await;
+    let (engine_status, status_code) = match &engine_health {
+        Ok(h) => (
+            h.status.as_str(),
+            match h.status {
+                crate::types::HealthStatus::Ok | crate::types::HealthStatus::Degraded => {
+                    StatusCode::OK
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            },
+        ),
+        Err(_) => ("timeout", StatusCode::SERVICE_UNAVAILABLE),
+    };
+    let options = state.proxy.options();
+    (
+        status_code,
+        Json(json!({
+            "status": if status_code == StatusCode::OK { "ok" } else { "unavailable" },
+            "engine": {"name": state.engine.name(), "status": engine_status},
+            "dedicated_session": dedicated_session_status(),
+            "proxy": {
+                "debug": options.debug,
+                "max_concurrent": options.max_concurrent,
+                "timeout_secs": options.timeout.as_secs(),
+                "queue_timeout_secs": options.queue_timeout.as_secs(),
+                "flow_log": options.flow_log_path.is_some(),
+                "replay_capture": options.replay_dir.is_some(),
+            },
+            "metrics": state.proxy.metrics_json(),
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/proxy/flows?limit=N`: recent redacted flows, newest first
+/// (mitmproxy flow list, metadata only). Scope: `models`.
+async fn list_flows(
+    State(state): State<ServerState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20)
+        .clamp(1, 100);
+    Json(json!({"flows": state.proxy.recent_flows(limit)}))
+}
+
+/// `POST /v1/proxy/replay/{flow_id}`: mitmproxy client replay, but
+/// only for flows captured under explicit debug
+/// (`MUSE_BRIDGE_PROXY_DEBUG=1`); otherwise a clear 409. Replays are
+/// forced non-streaming, pass the same brain gate + deadline, and are
+/// themselves recorded as redacted flows. Scope: `chat`.
+async fn replay_flow(
+    State(state): State<ServerState>,
+    Extension(ctx): Extension<FlowCtx>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    let Some(capture) = state.proxy.load_replay(&flow_id) else {
+        return openai_error_code(
+            StatusCode::CONFLICT,
+            "replay capture not available: enable MUSE_BRIDGE_PROXY_DEBUG=1 and re-send the original request first",
+            "invalid_request_error",
+            "replay_unavailable",
+        );
+    };
+    let anthropic = capture.path == "/v1/messages";
+    let mut req = if anthropic {
+        build_anthropic_request(&capture.body)
+    } else {
+        build_chat_request(&capture.body)
+    };
+    req.stream = false;
+    let model = req
+        .model
+        .clone()
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    note_flow(&ctx.meta, &model, false, 0);
+    let deadline = tokio::time::Instant::now() + state.proxy.options().timeout;
+    let (_permit, chunks) = match start_engine(&state, req, deadline, anthropic).await {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    let collected = collect_chunks(chunks, deadline, &ctx.meta).await;
+    if collected.timed_out {
+        return timeout_response(anthropic);
+    }
+    if let Some(e) = collected.error {
+        return if anthropic {
+            anthropic_error(status_of(e.status_code), e.safe_message(), "server_error")
+        } else {
+            openai_error(status_of(e.status_code), e.safe_message(), "server_error")
+        };
+    }
+    let mut response = if anthropic {
+        Json(anthropic_payload(&model, collected)).into_response()
+    } else {
+        Json(openai_payload(&model, collected)).into_response()
+    };
+    if let Ok(value) = header::HeaderValue::from_str(&flow_id) {
+        response.headers_mut().insert("x-replay-of", value);
+    }
+    response
+}
+
 // -- OpenAI -------------------------------------------------------------------
 
 struct OpenAiSse {
     chunks: ChunkStream,
+    _permit: Option<BrainPermit>,
+    deadline: tokio::time::Instant,
+    meta: SharedFlowMeta,
     id: String,
     created: u64,
     model: String,
@@ -405,9 +822,18 @@ impl OpenAiSse {
     }
 }
 
-fn openai_sse(chunks: ChunkStream, model: String) -> impl futures::Stream<Item = String> + Send {
+fn openai_sse(
+    chunks: ChunkStream,
+    model: String,
+    permit: BrainPermit,
+    deadline: tokio::time::Instant,
+    meta: SharedFlowMeta,
+) -> impl futures::Stream<Item = String> + Send {
     let state = OpenAiSse {
         chunks,
+        _permit: Some(permit),
+        deadline,
+        meta,
         id: completion_id(),
         created: now_secs(),
         model,
@@ -424,16 +850,23 @@ fn openai_sse(chunks: ChunkStream, model: String) -> impl futures::Stream<Item =
             if st.done {
                 return None;
             }
-            match st.chunks.next().await {
-                None => {
+            match tokio::time::timeout_at(st.deadline, st.chunks.next()).await {
+                Err(_) => {
+                    st.done = true;
+                    return Some((
+                        error_frame("brain timeout: total request deadline exceeded"),
+                        st,
+                    ));
+                }
+                Ok(None) => {
                     st.done = true;
                     return Some(("data: [DONE]\n\n".to_string(), st));
                 }
-                Some(Err(e)) => {
+                Ok(Some(Err(e))) => {
                     st.done = true;
                     return Some((error_frame(e.safe_message()), st));
                 }
-                Some(Ok(chunk)) => match chunk.kind {
+                Ok(Some(Ok(chunk))) => match chunk.kind {
                     ChunkKind::TextDelta => {
                         let frame = st.chunk_frame(json!({"content": chunk.text}), None);
                         return Some((frame, st));
@@ -444,6 +877,9 @@ fn openai_sse(chunks: ChunkStream, model: String) -> impl futures::Stream<Item =
                             Value::Array(items) => items,
                             other => vec![other],
                         };
+                        if let Ok(mut m) = st.meta.lock() {
+                            m.tool_calls += raw.len();
+                        }
                         let mut calls = Vec::new();
                         for item in raw {
                             let supplied = item.get("index").and_then(Value::as_i64);
@@ -490,7 +926,12 @@ fn openai_sse(chunks: ChunkStream, model: String) -> impl futures::Stream<Item =
     })
 }
 
-async fn chat_completions(State(state): State<ServerState>, bytes: Bytes) -> Response {
+async fn chat_completions(
+    State(state): State<ServerState>,
+    Extension(ctx): Extension<FlowCtx>,
+    bytes: Bytes,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + state.proxy.options().timeout;
     let body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(msg) => return openai_error(StatusCode::BAD_REQUEST, msg, "invalid_request_error"),
@@ -501,58 +942,32 @@ async fn chat_completions(State(state): State<ServerState>, bytes: Bytes) -> Res
         .clone()
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let stream_requested = req.stream;
-    let mut chunks = match state.engine.stream(req).await {
-        Ok(s) => s,
-        Err(e) => return openai_error(status_of(e.status_code), e.safe_message(), "server_error"),
+    note_flow(&ctx.meta, &model, stream_requested, bytes.len());
+    state
+        .proxy
+        .capture_replay(&ctx.id, "POST", "/v1/chat/completions", &body);
+    let (permit, chunks) = match start_engine(&state, req, deadline, false).await {
+        Ok(pair) => pair,
+        Err(response) => return response,
     };
     if stream_requested {
-        return sse_response(openai_sse(chunks, model));
+        return sse_response(openai_sse(
+            chunks,
+            model,
+            permit,
+            deadline,
+            ctx.meta.clone(),
+        ));
     }
-    let mut parts = String::new();
-    let mut final_text = String::new();
-    let mut usage: Option<Value> = None;
-    let mut tool_calls: Vec<Value> = Vec::new();
-    let mut error: Option<EngineError> = None;
-    while let Some(item) = chunks.next().await {
-        match item {
-            Ok(chunk) => match chunk.kind {
-                ChunkKind::TextDelta => parts.push_str(&chunk.text),
-                ChunkKind::Final => final_text = chunk.text,
-                ChunkKind::Usage => usage = Some(chunk.data),
-                ChunkKind::ToolCall => match chunk.data {
-                    Value::Array(items) => tool_calls.extend(items),
-                    other => tool_calls.push(other),
-                },
-                ChunkKind::Error => error = Some(EngineError::internal()),
-                ChunkKind::Activity => {}
-            },
-            Err(e) => {
-                error = Some(e);
-                break;
-            }
-        }
+    let collected = collect_chunks(chunks, deadline, &ctx.meta).await;
+    drop(permit);
+    if collected.timed_out {
+        return timeout_response(false);
     }
-    if let Some(e) = error {
+    if let Some(e) = collected.error {
         return openai_error(status_of(e.status_code), e.safe_message(), "server_error");
     }
-    let content = if parts.is_empty() { final_text } else { parts };
-    let mut message = json!({"role": "assistant", "content": content});
-    let mut finish = "stop";
-    if !tool_calls.is_empty() {
-        message["tool_calls"] = Value::Array(tool_calls);
-        finish = "tool_calls";
-    }
-    let mut payload = json!({
-        "id": completion_id(),
-        "object": "chat.completion",
-        "created": now_secs(),
-        "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-    });
-    if let Some(usage) = usage {
-        payload["usage"] = usage;
-    }
-    Json(payload).into_response()
+    Json(openai_payload(&model, collected)).into_response()
 }
 
 // -- Anthropic ----------------------------------------------------------------
@@ -584,6 +999,9 @@ fn tool_fields(call: &Value) -> (String, String, String) {
 
 struct AnthropicSse {
     chunks: ChunkStream,
+    _permit: Option<BrainPermit>,
+    deadline: tokio::time::Instant,
+    meta: SharedFlowMeta,
     model: String,
     started: bool,
     output_tokens: Value,
@@ -618,9 +1036,18 @@ impl AnthropicSse {
     }
 }
 
-fn anthropic_sse(chunks: ChunkStream, model: String) -> impl futures::Stream<Item = String> + Send {
+fn anthropic_sse(
+    chunks: ChunkStream,
+    model: String,
+    permit: BrainPermit,
+    deadline: tokio::time::Instant,
+    meta: SharedFlowMeta,
+) -> impl futures::Stream<Item = String> + Send {
     let state = AnthropicSse {
         chunks,
+        _permit: Some(permit),
+        deadline,
+        meta,
         model,
         started: false,
         output_tokens: json!(0),
@@ -656,19 +1083,29 @@ fn anthropic_sse(chunks: ChunkStream, model: String) -> impl futures::Stream<Ite
                 }));
                 return Some((frame, st));
             }
-            match st.chunks.next().await {
-                None => {
+            match tokio::time::timeout_at(st.deadline, st.chunks.next()).await {
+                Err(_) => {
+                    st.done = true;
+                    return Some((
+                        sse_frame(&json!({
+                            "type": "error",
+                            "error": {"type": "timeout_error", "message": "brain timeout: total request deadline exceeded"},
+                        })),
+                        st,
+                    ));
+                }
+                Ok(None) => {
                     if !st.closed {
                         st.closing_frames();
                         continue;
                     }
                     return None;
                 }
-                Some(Err(e)) => {
+                Ok(Some(Err(e))) => {
                     st.done = true;
                     return Some((error_frame(e.safe_message()), st));
                 }
-                Some(Ok(chunk)) => match chunk.kind {
+                Ok(Some(Ok(chunk))) => match chunk.kind {
                     ChunkKind::TextDelta => {
                         if st.text_index.is_none() {
                             let index = st.next_index;
@@ -698,6 +1135,9 @@ fn anthropic_sse(chunks: ChunkStream, model: String) -> impl futures::Stream<Ite
                             Value::Array(items) => items,
                             other => vec![other],
                         };
+                        if let Ok(mut m) = st.meta.lock() {
+                            m.tool_calls += raw.len();
+                        }
                         for call in &raw {
                             let (call_id, name, partial_json) = tool_fields(call);
                             let index = st.next_index;
@@ -757,7 +1197,59 @@ fn anthropic_usage(usage: Option<&Value>) -> Value {
     })
 }
 
-async fn messages(State(state): State<ServerState>, _uri: Uri, bytes: Bytes) -> Response {
+fn anthropic_payload(model: &str, collected: Collected) -> Value {
+    let mut content_blocks: Vec<Value> = Vec::new();
+    for call in &collected.tool_calls {
+        if !call.is_object() {
+            continue;
+        }
+        let function = call.get("function").filter(|f| f.is_object());
+        let name = function
+            .and_then(|f| f.get("name"))
+            .or_else(|| call.get("name"))
+            .cloned()
+            .unwrap_or_else(|| json!(""));
+        let input = function
+            .and_then(|f| f.get("arguments"))
+            .or_else(|| call.get("input"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        content_blocks.push(json!({
+            "type": "tool_use",
+            "id": call.get("id").cloned().unwrap_or_else(|| json!("")),
+            "name": name,
+            "input": input,
+        }));
+    }
+    let mut content: Vec<Value> = Vec::new();
+    if !collected.text.is_empty() {
+        content.push(json!({"type": "text", "text": collected.text}));
+    }
+    let stop_reason = if content_blocks.is_empty() {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    content.extend(content_blocks);
+    json!({
+        "id": message_id(),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": null,
+        "usage": anthropic_usage(collected.usage.as_ref()),
+    })
+}
+
+async fn messages(
+    State(state): State<ServerState>,
+    Extension(ctx): Extension<FlowCtx>,
+    _uri: Uri,
+    bytes: Bytes,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + state.proxy.options().timeout;
     let body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(msg) => return anthropic_error(StatusCode::BAD_REQUEST, msg, "invalid_request_error"),
@@ -768,92 +1260,32 @@ async fn messages(State(state): State<ServerState>, _uri: Uri, bytes: Bytes) -> 
         .clone()
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let stream_requested = req.stream;
-    let mut chunks = match state.engine.stream(req).await {
-        Ok(s) => s,
-        Err(e) => {
-            return anthropic_error(status_of(e.status_code), e.safe_message(), "server_error")
-        }
+    note_flow(&ctx.meta, &model, stream_requested, bytes.len());
+    state
+        .proxy
+        .capture_replay(&ctx.id, "POST", "/v1/messages", &body);
+    let (permit, chunks) = match start_engine(&state, req, deadline, true).await {
+        Ok(pair) => pair,
+        Err(response) => return response,
     };
     if stream_requested {
-        return sse_response(anthropic_sse(chunks, model));
+        return sse_response(anthropic_sse(
+            chunks,
+            model,
+            permit,
+            deadline,
+            ctx.meta.clone(),
+        ));
     }
-    let mut parts = String::new();
-    let mut final_text = String::new();
-    let mut usage: Option<Value> = None;
-    let mut content_blocks: Vec<Value> = Vec::new();
-    let mut error: Option<EngineError> = None;
-    while let Some(item) = chunks.next().await {
-        match item {
-            Ok(chunk) => match chunk.kind {
-                ChunkKind::TextDelta => parts.push_str(&chunk.text),
-                ChunkKind::Final => final_text = chunk.text,
-                ChunkKind::Usage => {
-                    if chunk.data.is_object() {
-                        usage = Some(chunk.data);
-                    }
-                }
-                ChunkKind::ToolCall => {
-                    let raw: Vec<Value> = match chunk.data {
-                        Value::Array(items) => items,
-                        other => vec![other],
-                    };
-                    for call in &raw {
-                        if !call.is_object() {
-                            continue;
-                        }
-                        let function = call.get("function").filter(|f| f.is_object());
-                        let name = function
-                            .and_then(|f| f.get("name"))
-                            .or_else(|| call.get("name"))
-                            .cloned()
-                            .unwrap_or_else(|| json!(""));
-                        let input = function
-                            .and_then(|f| f.get("arguments"))
-                            .or_else(|| call.get("input"))
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        content_blocks.push(json!({
-                            "type": "tool_use",
-                            "id": call.get("id").cloned().unwrap_or_else(|| json!("")),
-                            "name": name,
-                            "input": input,
-                        }));
-                    }
-                }
-                ChunkKind::Error => error = Some(EngineError::internal()),
-                ChunkKind::Activity => {}
-            },
-            Err(e) => {
-                error = Some(e);
-                break;
-            }
-        }
+    let collected = collect_chunks(chunks, deadline, &ctx.meta).await;
+    drop(permit);
+    if collected.timed_out {
+        return timeout_response(true);
     }
-    if let Some(e) = error {
+    if let Some(e) = collected.error {
         return anthropic_error(status_of(e.status_code), e.safe_message(), "server_error");
     }
-    let text = if parts.is_empty() { final_text } else { parts };
-    let mut content: Vec<Value> = Vec::new();
-    if !text.is_empty() {
-        content.push(json!({"type": "text", "text": text}));
-    }
-    let stop_reason = if content_blocks.is_empty() {
-        "end_turn"
-    } else {
-        "tool_use"
-    };
-    content.extend(content_blocks);
-    Json(json!({
-        "id": message_id(),
-        "type": "message",
-        "role": "assistant",
-        "model": model,
-        "content": content,
-        "stop_reason": stop_reason,
-        "stop_sequence": null,
-        "usage": anthropic_usage(usage.as_ref()),
-    }))
-    .into_response()
+    Json(anthropic_payload(&model, collected)).into_response()
 }
 
 #[cfg(test)]
@@ -1353,5 +1785,175 @@ mod tests {
             !build_anthropic_request(&json!({})).stream,
             "Anthropic defaults false"
         );
+    }
+
+    #[tokio::test]
+    async fn health_flows_and_metrics_redacted() {
+        let engine = FakeEngine::new(vec![
+            Chunk::tool_call(
+                json!([{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]),
+            ),
+            Chunk::final_text(""),
+        ]);
+        let state = ServerState::with_admin_key_scopes(
+            Arc::new(engine),
+            Some("test-key".to_string()),
+            Some("models,chat"),
+        );
+        // Unauthenticated health is a fixed OpenAI-shaped 401.
+        let req = HttpRequest::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, text) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(text.contains("invalid_request_error"));
+        // A chat flow with a marker prompt that must never be recorded.
+        let body = r#"{"model":"muse","stream":false,"messages":[{"role":"user","content":"SECRET-PROMPT-MARKER"}]}"#;
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", "Bearer test-key")
+            .header("x-request-id", "flowtest1")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, headers, _) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-flow-id"], "flowtest1");
+        // models scope may read health (existing serve.env scopes).
+        let req = HttpRequest::builder()
+            .uri("/v1/health")
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, text) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert!(value["metrics"]["requests_total"].as_u64().unwrap() >= 2);
+        assert_eq!(value["metrics"]["last_error"]["class"], "auth");
+        assert!(value["dedicated_session"]["configured"].is_boolean());
+        assert!(!text.contains("SECRET-PROMPT-MARKER"));
+        assert!(!text.contains("test-key"));
+        // Flow list: model + tool_calls recorded, prompt absent.
+        let req = HttpRequest::builder()
+            .uri("/v1/proxy/flows?limit=10")
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, text) = send(router(state), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!text.contains("SECRET-PROMPT-MARKER"), "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let flow = value["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["flow_id"] == "flowtest1")
+            .expect("chat flow recorded")
+            .clone();
+        assert_eq!(flow["model"], "muse");
+        assert_eq!(flow["tool_calls"], 1);
+        assert_eq!(flow["status"], 200);
+        assert!(flow["request_bytes"].as_u64().unwrap() > 0);
+        assert!(flow["response_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(flow["error"], Value::Null);
+    }
+
+    struct PendingEngine;
+    #[async_trait::async_trait]
+    impl crate::types::ChatEngine for PendingEngine {
+        async fn stream(
+            &self,
+            _req: ChatRequest,
+        ) -> Result<crate::types::ChunkStream, EngineError> {
+            Ok(Box::pin(futures::stream::poll_fn(|_| {
+                std::task::Poll::Pending
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn brain_busy_429_and_total_timeout_504() {
+        // Busy: first streaming request holds the single permit;
+        // the concurrent one queues briefly then gets a clear 429.
+        let state = ServerState::new(Arc::new(PendingEngine)).with_proxy_options(ProxyOptions {
+            queue_timeout: std::time::Duration::from_millis(50),
+            timeout: std::time::Duration::from_secs(30),
+            ..ProxyOptions::default()
+        });
+        let app = router(state);
+        let first = app
+            .clone()
+            .oneshot(post(
+                "/v1/chat/completions",
+                r#"{"stream":true,"messages":[]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let (status, headers, text) = send(
+            app,
+            post("/v1/chat/completions", r#"{"stream":false,"messages":[]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["error"]["code"], "brain_busy");
+        assert_eq!(value["error"]["type"], "rate_limit_error");
+        drop(first);
+        // Timeout: buffered request past the total deadline -> 504.
+        let state = ServerState::new(Arc::new(PendingEngine)).with_proxy_options(ProxyOptions {
+            timeout: std::time::Duration::from_millis(50),
+            ..ProxyOptions::default()
+        });
+        let (status, _, text) = send(
+            router(state),
+            post("/v1/chat/completions", r#"{"stream":false,"messages":[]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["error"]["code"], "brain_timeout");
+    }
+
+    #[tokio::test]
+    async fn replay_requires_debug_capture() {
+        // Debug off: clear 409, nothing captured.
+        let (status, _, text) = send(
+            app(FakeEngine::text("hello")),
+            post("/v1/proxy/replay/whatever1", "{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("replay_unavailable"));
+        // Debug on: capture then replay the same flow id.
+        let dir = std::env::temp_dir().join(format!("bridge-http-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = ServerState::new(Arc::new(FakeEngine::text("hello"))).with_proxy_options(
+            ProxyOptions {
+                debug: true,
+                replay_dir: Some(dir.clone()),
+                ..ProxyOptions::default()
+            },
+        );
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("x-request-id", "replayme1")
+            .body(Body::from(
+                r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let (status, _, _) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, text) =
+            send(router(state), post("/v1/proxy/replay/replayme1", "{}")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(headers["x-replay-of"], "replayme1");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], "hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
