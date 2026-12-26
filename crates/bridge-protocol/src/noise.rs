@@ -215,6 +215,23 @@ pub fn frame_payload(
     }
     .encode_to_vec()
 }
+/// Noise messages cap at 65535 bytes; screenshot chat bodies exceed
+/// that, so outbound envelopes split into transport chunks the
+/// gateway reassembles by chunk_id (mirrors inbound reassemble).
+pub const NOISE_CHUNK_PAYLOAD: usize = 48_000;
+
+pub fn chunk_frames(payload: &[u8], chunk_id: i64) -> Vec<Vec<u8>> {
+    if payload.len() <= NOISE_CHUNK_PAYLOAD {
+        return vec![frame_payload(chunk_id, 0, 1, payload)];
+    }
+    let total = payload.len().div_ceil(NOISE_CHUNK_PAYLOAD) as u32;
+    payload
+        .chunks(NOISE_CHUNK_PAYLOAD)
+        .enumerate()
+        .map(|(index, part)| frame_payload(chunk_id, index as u32, total, part))
+        .collect()
+}
+
 pub fn reassemble_chunk(
     chunks: &mut HashMap<i64, HashMap<u32, Vec<u8>>>,
     chunk_id: i64,
@@ -755,15 +772,17 @@ impl GatewayConnection {
             payload: frame_bytes.to_vec(),
         };
         let chunk_id = uuid::Uuid::new_v4().as_u128() as i64;
-        let frame = frame_payload(chunk_id, 0, 1, &outer.encode_to_vec());
-        let ciphertext = self.noise.encrypt(&frame)?;
-        tokio::time::timeout(
-            IO_TIMEOUT,
-            self.ws.send(WsMessage::Binary(ciphertext.into())),
-        )
-        .await
-        .map_err(|_| "gateway write timed out".to_string())?
-        .map_err(|_| "gateway write failed".to_string())
+        for frame in chunk_frames(&outer.encode_to_vec(), chunk_id) {
+            let ciphertext = self.noise.encrypt(&frame)?;
+            tokio::time::timeout(
+                IO_TIMEOUT,
+                self.ws.send(WsMessage::Binary(ciphertext.into())),
+            )
+            .await
+            .map_err(|_| "gateway write timed out".to_string())?
+            .map_err(|_| "gateway write failed".to_string())?;
+        }
+        Ok(())
     }
     async fn read_service_frame(&mut self, deadline: Instant) -> Result<ServiceFrame, String> {
         loop {
@@ -2440,7 +2459,10 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
         .unwrap_or(0);
     let send_raw = match client.request_raw("chat.send", Some(&body), None).await {
         Ok(raw) => raw,
-        Err(err) => return vec![Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))],
+        Err(err) => {
+            eprintln!("brain chat.send failed: {err}");
+            return vec![Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))];
+        }
     };
     let mut out: Vec<Chunk> = Vec::new();
     let mut seen: HashMap<i64, String> = HashMap::new();
@@ -2628,6 +2650,29 @@ mod tests {
             {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}}
         ]})]);
         assert!(extract_latest_image(&anthropic).unwrap().is_some());
+    }
+
+    #[test]
+    fn chunk_frames_split_and_reassemble_large_payloads() {
+        let payload = vec![7u8; NOISE_CHUNK_PAYLOAD * 2 + 123];
+        let frames = chunk_frames(&payload, 42);
+        assert_eq!(frames.len(), 3);
+        let mut chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
+        let mut joined = None;
+        for frame in &frames {
+            assert!(frame.len() < 65535);
+            let decoded = NoiseTransportFrame::decode(frame.as_slice()).unwrap();
+            assert_eq!(decoded.chunk_id, 42);
+            joined = reassemble_chunk(
+                &mut chunks,
+                decoded.chunk_id,
+                decoded.chunk_index,
+                decoded.total_chunks,
+                decoded.payload,
+            );
+        }
+        assert_eq!(joined, Some(payload));
+        assert_eq!(chunk_frames(b"small", 1).len(), 1);
     }
 
     #[test]
