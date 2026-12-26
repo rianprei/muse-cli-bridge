@@ -1179,6 +1179,167 @@ fn prompt_from(req: &ChatRequest) -> String {
     }
     String::new()
 }
+/// Render one message content value as prompt text. Image parts cannot be
+/// uploaded through chat.send, so they become an explicit placeholder.
+fn render_content(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text.clone()),
+                Value::Object(obj) => match obj.get("type").and_then(Value::as_str) {
+                    Some("text") => obj.get("text").and_then(Value::as_str).map(str::to_string),
+                    Some("image_url") | Some("image") | Some("input_image") => Some(
+                        "[screenshot image not attached to this chat; capture the screen with your own device tools if you need to see it]"
+                            .to_string(),
+                    ),
+                    Some("tool_result") => Some(format!(
+                        "[tool result {}] {}",
+                        obj.get("tool_use_id").and_then(Value::as_str).unwrap_or(""),
+                        render_content(obj.get("content"))
+                    )),
+                    _ => obj.get("text").and_then(Value::as_str).map(str::to_string),
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn tool_names(req: &ChatRequest) -> Vec<String> {
+    req.tools
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|tool| {
+            tool.get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| tool.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Full prompt for tool-using clients (DeskDive brain): system, history,
+/// tool schemas and an exact reply contract the bridge can parse back
+/// into OpenAI tool_calls. Plain single-user chats keep the raw prompt.
+fn render_prompt(req: &ChatRequest) -> String {
+    let tools = req.tools.as_deref().unwrap_or_default();
+    if tools.is_empty() && req.messages.len() <= 1 {
+        return prompt_from(req);
+    }
+    let mut out = String::from(
+        "[Brain request via muse-cli-bridge]\nYou are the brain of a desktop-control client. Follow the system instructions and conversation below exactly.\n",
+    );
+    if !tools.is_empty() {
+        out.push_str("\n## Tools\n");
+        for tool in tools {
+            let function = tool.get("function").unwrap_or(tool);
+            out.push_str(&format!("- {function}\n"));
+        }
+    }
+    out.push_str("\n## Conversation\n");
+    for message in &req.messages {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
+        out.push_str(&format!("\n### {role}\n"));
+        let text = render_content(message.get("content"));
+        if !text.is_empty() {
+            out.push_str(&text);
+            out.push('\n');
+        }
+        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+            out.push_str(&format!(
+                "```tool_calls\n{}\n```\n",
+                Value::Array(calls.clone())
+            ));
+        }
+        if role == "tool" {
+            if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
+                out.push_str(&format!("[result for tool call {id}]\n"));
+            }
+        }
+    }
+    if !tools.is_empty() {
+        out.push_str(
+            "\n## Reply format\nReply with plain text to speak or finish. To act, end your reply with exactly one fenced block and nothing after it:\n```tool_calls\n[{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":0.5,\"y\":0.5}}}}]\n```\nUse only the listed tools, with arguments matching their schemas. Coordinates are normalized [0,1]. Screenshot images are not attached to this chat: if you need to see the screen, capture it with your own device tools before deciding, and never guess a target position.\n",
+        );
+    }
+    out
+}
+
+/// Split a brain reply into spoken text and OpenAI-shaped tool calls.
+/// Only the exact ```tool_calls fence counts, and only listed tools pass.
+fn parse_tool_calls(text: &str, allowed: &[String]) -> (String, Vec<Value>) {
+    let Some(start) = text.rfind("```tool_calls") else {
+        return (text.trim().to_string(), Vec::new());
+    };
+    let rest = &text[start + "```tool_calls".len()..];
+    let Some(end) = rest.find("```") else {
+        return (text.trim().to_string(), Vec::new());
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(rest[..end].trim()) else {
+        return (text.trim().to_string(), Vec::new());
+    };
+    let items = match parsed {
+        Value::Array(items) => items,
+        single @ Value::Object(_) => vec![single],
+        _ => return (text.trim().to_string(), Vec::new()),
+    };
+    let mut calls = Vec::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !allowed.iter().any(|known| known == name) {
+            continue;
+        }
+        let arguments = match item.get("arguments") {
+            Some(Value::String(raw)) => raw.clone(),
+            Some(other) => other.to_string(),
+            None => "{}".to_string(),
+        };
+        calls.push(json!({
+            "id": format!("call_{}_{}", &uuid::Uuid::new_v4().simple().to_string()[..8], calls.len()),
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }));
+    }
+    if calls.is_empty() {
+        return (text.trim().to_string(), Vec::new());
+    }
+    (text[..start].trim().to_string(), calls)
+}
+
+/// Final reply as chunks: cleaned text delta, tool calls, final marker.
+fn final_chunks(text: String, seq: i64, allowed: &[String]) -> Vec<Chunk> {
+    let (clean, calls) = if allowed.is_empty() {
+        (text, Vec::new())
+    } else {
+        parse_tool_calls(&text, allowed)
+    };
+    let mut chunks = Vec::new();
+    if !allowed.is_empty() && !clean.is_empty() {
+        chunks.push(Chunk::text_delta(clean.clone()));
+    }
+    if !calls.is_empty() {
+        chunks.push(Chunk::new(ChunkKind::ToolCall).with_data(Value::Array(calls)));
+    }
+    let data = if seq > 0 {
+        json!({"seq": seq})
+    } else {
+        json!({})
+    };
+    chunks.push(Chunk::final_text(clean).with_data(data));
+    chunks
+}
+
 fn activity_rows(raw: &[u8], since_ms: i64) -> Vec<Value> {
     let Ok(parsed) = json_body(raw) else {
         return Vec::new();
@@ -1676,7 +1837,8 @@ impl Engine for NoiseEngine {
     }
 }
 async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> {
-    let mut body = json!({"items": [{"type": "text", "text": prompt_from(&req)}]});
+    let allowed_tools = tool_names(&req);
+    let mut body = json!({"items": [{"type": "text", "text": render_prompt(&req)}]});
     let scope = match &req.session_id {
         Some(id) => {
             body["session_id"] = json!(id);
@@ -1734,7 +1896,7 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
                     if finished.insert(seq) {
                         sent_final += 1;
                         changed = true;
-                        out.push(Chunk::final_text(text).with_data(json!({"seq": seq})));
+                        out.extend(final_chunks(text, seq, &allowed_tools));
                     }
                 } else {
                     let previous = seen.get(&seq).cloned().unwrap_or_default();
@@ -1742,7 +1904,7 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
                         seen.insert(seq, text.clone());
                         changed = true;
                         let delta = text.strip_prefix(&previous).unwrap_or(&text);
-                        if !delta.is_empty() {
+                        if !delta.is_empty() && allowed_tools.is_empty() {
                             out.push(
                                 Chunk::text_delta(delta.to_string()).with_data(json!({"seq": seq})),
                             );
@@ -1785,12 +1947,7 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
     if sent_final == 0 {
         match reply_from_raw(&send_raw, baseline) {
             Some((text, seq)) => {
-                let data = if seq > 0 {
-                    json!({"seq": seq})
-                } else {
-                    json!({})
-                };
-                out.push(Chunk::final_text(text).with_data(data));
+                out.extend(final_chunks(text, seq, &allowed_tools));
             }
             None => out.push(
                 Chunk::new(ChunkKind::Error).with_data(json!({"error": "empty gateway reply"})),
@@ -1831,6 +1988,57 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+    }
+
+    #[test]
+    fn brain_prompt_renders_system_tools_history_and_image_placeholder() {
+        let mut req = ChatRequest::new(vec![
+            json!({"role": "system", "content": "be brief"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "click ok"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "done"}),
+        ]);
+        req.tools = Some(vec![json!({"type": "function", "function": {
+            "name": "click", "description": "click", "parameters": {"type": "object"}
+        }})]);
+        let prompt = render_prompt(&req);
+        assert!(prompt.contains("be brief"));
+        assert!(prompt.contains("click ok"));
+        assert!(prompt.contains("screenshot image not attached"));
+        assert!(!prompt.contains("base64,AAAA"));
+        assert!(prompt.contains("result for tool call call_1"));
+        assert!(prompt.contains("```tool_calls"));
+        assert_eq!(tool_names(&req), vec!["click".to_string()]);
+    }
+
+    #[test]
+    fn plain_single_user_prompt_is_unchanged() {
+        let req = ChatRequest::user_prompt("pong?");
+        assert_eq!(render_prompt(&req), "pong?");
+    }
+
+    #[test]
+    fn tool_call_fence_parses_only_listed_tools() {
+        let allowed = vec!["click".to_string()];
+        let reply = "Vou clicar.\n```tool_calls\n[{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":0.5,\"y\":0.25}}}}]\n```";
+        let (clean, calls) = parse_tool_calls(reply, &allowed);
+        assert_eq!(clean, "Vou clicar.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "click");
+        assert!(calls[0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("0.25"));
+        let (_, none) = parse_tool_calls(
+            "```tool_calls\n[{\"name\":\"shell\",\"arguments\":{}}]\n```",
+            &allowed,
+        );
+        assert!(none.is_empty());
+        let chunks = final_chunks(reply.to_string(), 7, &allowed);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[1].kind, ChunkKind::ToolCall);
     }
 
     #[test]
