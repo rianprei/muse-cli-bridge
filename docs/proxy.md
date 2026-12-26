@@ -31,6 +31,18 @@ No Python mitmproxy runs in the path; the bridge stays 100% Rust.
   Note: the health flow itself is recorded after its body completes,
   so totals lag by the in-flight health request.
 - `GET /v1/proxy/flows?limit=N` — redacted recent flows (scope `models`).
+- `GET /healthz` — gateway health: breaker state, inflight/max,
+  requests/errors, draining, dedicated-session indicator. Auth:
+  `health` scope (or `models`, as above). Always 200; read `ok` /
+  `breaker` in the body.
+- `GET /metrics` — Prometheus text: gateway RED + saturation
+  (`muse_proxy_*`) plus HTTP flow totals (`muse_http_*`). Auth:
+  `health` scope (or `models`).
+- `GET /v1/flows` — gateway turn flows (scope `models`): shape,
+  timings, chunk kinds, retries; same flow id as the HTTP flow.
+- `POST /v1/flows/{id}/replay` — synthetic server replay (scope
+  `chat`): deterministic SSE from the recorded chunk-kind shape,
+  offline, no content was ever stored.
 - `POST /v1/proxy/replay/{flow_id}` — client replay (scope `chat`).
   Forced non-streaming, same brain gate + deadline, response shaped
   like the original surface, `x-replay-of` header set. Without a
@@ -47,6 +59,22 @@ with `Retry-After: 2` — DeskDive can show/retry that instead of
 piling onto the dedicated session. No automatic retry is done
 server-side: re-sending a brain prompt is the client's decision.
 
+Inside that gate sits the gateway resilience layer (`gateway.rs`,
+design record in `PROXY.md`): circuit breaker (5 consecutive
+transport failures -> open 30s -> half-open single probe; 4xx and
+client cancels count as neither) and bulkhead (default 4 inflight,
+30s queue, then `503` + `Retry-After`) are checked *before* the
+brain gate so an open circuit fails fast instead of queueing;
+effective concurrency is the tighter of the two gates. Retry is
+pre-accept only: an engine `503` before any chunk retries at most
+twice under a 20%-of-requests budget (min 3) with jittered backoff;
+after any chunk there is never a replay, and a dedicated-session
+failure (an error chunk, not a 503) is never retried. First-byte
+(180s) and idle-between-chunks (90s) timeouts run inside the total
+deadline; SSE gets a `: ping` heartbeat every 15s that does not
+mask a dead upstream (the idle clock keeps running). Request
+bodies are capped at 8 MiB by default.
+
 Each brain request has a **total deadline**
 (`MUSE_BRIDGE_PROXY_TIMEOUT_SECS`, default 600) covering queue wait,
 engine start and streaming. Buffered expiry: `504` code
@@ -62,6 +90,13 @@ engine start and streaming. Buffered expiry: `504` code
 | `MUSE_BRIDGE_PROXY_MAX_CONCURRENT` | 1 | concurrent brain requests (1..16). |
 | `MUSE_BRIDGE_FLOWS_PATH` | `~/.config/muse-cli-bridge/flows.jsonl` | flow log path; `off` disables the file (ring/metrics stay). |
 | `MUSE_BRIDGE_PROXY_REPLAY_DIR` | `~/.config/muse-cli-bridge/replay` | debug capture dir (only used with debug on). |
+| `MUSE_PROXY_MAX_INFLIGHT` | 4 | bulkhead cap (1..64). |
+| `MUSE_PROXY_QUEUE_WAIT_SECS` | 30 | bulkhead queue wait before 503 (0..300). |
+| `MUSE_PROXY_FIRST_BYTE_SECS` | 180 | first-chunk timeout (1..1800). |
+| `MUSE_PROXY_IDLE_SECS` | 90 | idle-between-chunks timeout (1..1800). |
+| `MUSE_PROXY_TOTAL_SECS` | 900 | gateway total timeout (1..7200); effective total is the earlier of this and `MUSE_BRIDGE_PROXY_TIMEOUT_SECS`. |
+| `MUSE_PROXY_HEARTBEAT_SECS` | 15 | SSE heartbeat interval (1..120). |
+| `MUSE_PROXY_BODY_CAP_BYTES` | 8388608 | request body cap (1 KiB..64 MiB). |
 
 ## Debug replay capture (off by default)
 
@@ -85,9 +120,9 @@ curl -s -X POST -H "Authorization: Bearer $KEY" localhost:8765/v1/proxy/replay/<
 
 - `request_bytes` comes from the parsed body on chat/messages, else
   `Content-Length` (chunked non-chat requests may record `null`).
-- Replay covers chat/messages captures only; there is no CLI replay
-  (the binary crate is out of this layer's scope) and no server
-  replay / intercept / addon system (see table).
+- Client replay covers chat/messages captures only; server replay
+  is the synthetic chunk-shape SSE above. No CLI replay, intercept
+  or addon system (see table).
 - Upstream is the injected `ChatEngine` (Noise/Muse); there is no
   configurable upstream proxy hook, and none was invented.
 - Metrics are in-memory since process start; the JSONL is the
