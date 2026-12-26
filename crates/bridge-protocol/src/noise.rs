@@ -1954,10 +1954,31 @@ async fn resolve_brain_session(client: &NoiseClient, name: &str) -> Result<Strin
         .map_err(|err| format!("session.start failed: {err}"))?;
     let parsed = json_body(&raw).map_err(|err| format!("session.start failed: {err}"))?;
     if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
-        return Err("session.start failed: gateway returned ok=false".to_string());
+        // Error code only (never values/secrets) so the journal is useful.
+        let code = ["error", "code", "status"]
+            .iter()
+            .find_map(|k| parsed.get(k).and_then(Value::as_str))
+            .unwrap_or("ok=false");
+        return Err(format!("session.start failed: gateway error {code}"));
     }
-    let session_id = extract_session_id(&parsed)
-        .ok_or_else(|| "session.start failed: no session id in gateway reply".to_string())?;
+    let session_id = match extract_session_id(&parsed) {
+        Some(id) => id,
+        None => {
+            // Key names only, to diagnose an unexpected reply shape.
+            let keys: Vec<&str> = parsed
+                .as_object()
+                .map(|o| o.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let result_keys: Vec<&str> = parsed
+                .get("result")
+                .and_then(Value::as_object)
+                .map(|o| o.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            return Err(format!(
+                "session.start failed: no session id in gateway reply (keys={keys:?} result_keys={result_keys:?})"
+            ));
+        }
+    };
     persist_brain_session(&path, name, &session_id)?;
     // Naming is best-effort; the persisted id is what routes requests.
     let _ = client
@@ -1997,6 +2018,7 @@ async fn chat_collect(client: Arc<NoiseClient>, req: ChatRequest) -> Vec<Chunk> 
             Some(name) => match resolve_brain_session(&client, name).await {
                 Ok(id) => Some(id),
                 Err(err) => {
+                    eprintln!("brain dedicated session '{name}' unavailable: {err}");
                     return vec![Chunk::new(ChunkKind::Error).with_data(json!({
                         "error": format!(
                             "brain dedicated session '{name}' unavailable: {err}; refusing to fall back to the main chat"
