@@ -809,18 +809,12 @@ impl GatewayConnection {
     ) -> Result<i64, String> {
         let real = real_method(method);
         let route = route_for(real).ok_or_else(|| "unknown_route".to_string())?;
-        let mut path = route.path.clone().unwrap_or_default();
-        if path.contains('{') {
-            if let Some(obj) = body.and_then(|b| b.as_object()) {
-                for (key, value) in obj {
-                    let placeholder = format!("{{{key}}}");
-                    if path.contains(&placeholder) {
-                        path = path.replace(&placeholder, &percent_encode(&scalar_string(value)));
-                    }
-                }
-            }
-        }
-        if let Some(query) = query {
+        let (mut path, query) = substitute_path_params(
+            route.path.clone().unwrap_or_default(),
+            body,
+            query.cloned(),
+        );
+        if let Some(query) = &query {
             let qs = query_string(query);
             if !qs.is_empty() {
                 path.push(if path.contains('?') { '&' } else { '?' });
@@ -968,6 +962,36 @@ pub fn safe_seq(value: Option<&Value>) -> i64 {
 /// Sanitized gateway error detail: " code=<code> message=<message>"
 /// from {"error":{"code":..,"message":..}} bodies, truncated and
 /// control-stripped. Empty when the body carries no usable error.
+/// Fill `{placeholder}` path segments from body/query fields (GET
+/// requests carry their fields in the query after request() moves the
+/// body there). Consumed query keys are dropped from the query string.
+fn substitute_path_params(
+    mut path: String,
+    body: Option<&Value>,
+    mut query: Option<Value>,
+) -> (String, Option<Value>) {
+    if !path.contains('{') {
+        return (path, query);
+    }
+    let mut consumed: Vec<String> = Vec::new();
+    for source in [body, query.as_ref()] {
+        if let Some(obj) = source.and_then(|v| v.as_object()) {
+            for (key, value) in obj {
+                let placeholder = format!("{{{key}}}");
+                if path.contains(&placeholder) {
+                    path = path.replace(&placeholder, &percent_encode(&scalar_string(value)));
+                    consumed.push(key.clone());
+                }
+            }
+        }
+    }
+    if let Some(obj) = query.as_mut().and_then(|v| v.as_object_mut()) {
+        for key in &consumed {
+            obj.remove(key);
+        }
+    }
+    (path, query)
+}
 fn gateway_error_detail(raw: &[u8]) -> String {
     let Ok(parsed) = serde_json::from_slice::<Value>(raw) else {
         return String::new();
@@ -2365,6 +2389,23 @@ mod tests {
         assert_eq!(logical_route("chat.send"), Some("chat.stream"));
         assert_eq!(service_id("daemon"), Some(0));
         assert_eq!(service_id("yolk"), Some(5));
+    }
+
+    #[test]
+    fn path_params_substitute_from_query_and_are_consumed() {
+        let (path, query) = substitute_path_params(
+            "/api/session/list/{id}".to_string(),
+            None,
+            Some(json!({"id": "abc-123", "limit": 1})),
+        );
+        assert_eq!(path, "/api/session/list/abc-123");
+        assert_eq!(query, Some(json!({"limit": 1})));
+        let (path, _) = substitute_path_params(
+            "/api/chat/{thread_id}/seen".to_string(),
+            Some(&json!({"thread_id": "t 1"})),
+            None,
+        );
+        assert_eq!(path, "/api/chat/t%201/seen");
     }
 
     #[test]
