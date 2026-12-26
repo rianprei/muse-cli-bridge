@@ -11,6 +11,7 @@
 
 pub mod automations;
 pub mod backend;
+pub mod gateway;
 pub mod http;
 pub mod mcp;
 pub mod sanitize;
@@ -20,6 +21,7 @@ pub mod workflow;
 
 pub use automations::{AutomationError, AutomationStore, AutomationSummary};
 pub use backend::{CredentialStatus, MuseBackend, PersonalAgent, RawBridge};
+pub use gateway::{backoff, Flow, GateError, ProxyConfig, ProxyCore};
 pub use http::{
     build_anthropic_request, build_chat_request, default_addr, router, serve_http, ServerState,
     DEFAULT_BIND, DEFAULT_MODEL,

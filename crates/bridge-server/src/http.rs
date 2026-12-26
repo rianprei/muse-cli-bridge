@@ -24,6 +24,7 @@ use futures::stream;
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
 
+use crate::gateway::{backoff, now_secs as flow_now_secs, Flow, GateError, ProxyCore};
 use crate::types::{ChatEngine, ChatRequest, ChunkKind, ChunkStream, EngineError};
 
 pub const DEFAULT_MODEL: &str = "muse";
@@ -41,6 +42,7 @@ pub fn default_addr() -> SocketAddr {
 #[derive(Clone)]
 pub struct ServerState {
     engine: Arc<dyn ChatEngine>,
+    proxy: Arc<ProxyCore>,
     /// SHA-256 of the admin key; the plaintext is never retained.
     admin_key_hash: Option<[u8; 32]>,
     /// Route-class scopes granted to the key: `models`, `chat`.
@@ -68,6 +70,7 @@ impl ServerState {
     pub fn new(engine: Arc<dyn ChatEngine>) -> Self {
         Self {
             engine,
+            proxy: Arc::new(ProxyCore::from_env()),
             admin_key_hash: None,
             admin_scopes: parse_scopes(None),
         }
@@ -85,6 +88,7 @@ impl ServerState {
         let admin_key_hash = admin_key.filter(|k| !k.is_empty()).map(|k| hash_key(&k));
         Self {
             engine,
+            proxy: Arc::new(ProxyCore::from_env()),
             admin_key_hash,
             admin_scopes: parse_scopes(scopes),
         }
@@ -100,6 +104,11 @@ impl ServerState {
         )
     }
 
+    pub fn with_proxy(mut self, proxy: ProxyCore) -> Self {
+        self.proxy = Arc::new(proxy);
+        self
+    }
+
     pub fn auth_enabled(&self) -> bool {
         self.admin_key_hash.is_some()
     }
@@ -109,7 +118,13 @@ impl ServerState {
 /// [`default_addr`] for the loopback default; no other bind is implied.
 pub async fn serve_http(addr: SocketAddr, state: ServerState) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(state)).await
+    let proxy = state.proxy.clone();
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            proxy.begin_drain();
+        })
+        .await
 }
 
 pub fn router(state: ServerState) -> Router {
@@ -117,7 +132,14 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        .route("/v1/flows", get(flows))
+        .route("/v1/flows/{id}/replay", post(replay_flow))
         .fallback(not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(
+            state.proxy.config.body_cap_bytes,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
         .with_state(state)
 }
@@ -179,7 +201,7 @@ fn unauthorized(path: &str) -> Response {
 
 fn required_scope(path: &str) -> Option<&'static str> {
     match path {
-        "/v1/models" => Some("models"),
+        "/v1/models" | "/healthz" | "/metrics" | "/v1/flows" => Some("models"),
         "/v1/chat/completions" | "/v1/messages" => Some("chat"),
         _ => None,
     }
@@ -366,7 +388,7 @@ fn sse_response(frames: impl futures::Stream<Item = String> + Send + 'static) ->
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
         .header("x-accel-buffering", "no")
         .body(body)
         .expect("static SSE headers are valid")
@@ -378,6 +400,237 @@ async fn models() -> Json<Value> {
         "object": "list",
         "data": [{"id": DEFAULT_MODEL, "object": "model", "created": created, "owned_by": "muse-cli-bridge"}],
     }))
+}
+
+// -- proxy core wiring (gateway.rs) ------------------------------------------
+async fn healthz(State(state): State<ServerState>) -> Json<Value> {
+    Json(state.proxy.health_json())
+}
+async fn metrics(State(state): State<ServerState>) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
+        .body(Body::from(state.proxy.metrics_text()))
+        .expect("static metrics headers")
+}
+async fn flows(State(state): State<ServerState>) -> Json<Value> {
+    Json(state.proxy.flows_json())
+}
+/// mitmproxy server-replay: deterministic synthetic SSE from the recorded
+/// chunk-kind shape. No content was ever stored, so none can leak.
+async fn replay_flow(
+    State(state): State<ServerState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(flow) = state.proxy.flow_by_id(&id) else {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "flow not found",
+            "invalid_request_error",
+        );
+    };
+    let frames: Vec<String> = flow
+        .chunk_kinds
+        .iter()
+        .map(|kind| sse_frame(&json!({"replay": true, "flow": flow.id, "kind": kind})))
+        .chain(["data: [DONE]\n\n".to_string()])
+        .collect();
+    sse_response(stream::iter(frames))
+}
+fn gate_error_response(err: GateError, anthropic: bool) -> Response {
+    let (msg, retry_after) = match err {
+        GateError::Overloaded => ("proxy overloaded", 5),
+        GateError::CircuitOpen { retry_after_secs } => ("upstream circuit open", retry_after_secs),
+    };
+    let mut resp = if anthropic {
+        anthropic_error(StatusCode::SERVICE_UNAVAILABLE, msg, "overloaded_error")
+    } else {
+        openai_error(StatusCode::SERVICE_UNAVAILABLE, msg, "server_error")
+    };
+    if let Ok(v) = header::HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+/// Open a turn with retry ONLY on pre-accept 503 (connect/unavailable
+/// class), bounded by max_retries + Envoy retry budget + jitter backoff.
+/// After any chunk exists this is never called again: no replay, ever.
+async fn open_turn(
+    state: &ServerState,
+    req: &ChatRequest,
+) -> Result<(ChunkStream, u32), EngineError> {
+    let mut attempt = 0u32;
+    loop {
+        match state.engine.stream(req.clone()).await {
+            Ok(chunks) => return Ok((chunks, attempt)),
+            Err(e)
+                if e.status_code == 503
+                    && attempt < state.proxy.config.max_retries
+                    && state.proxy.retry_allowed() =>
+            {
+                state
+                    .proxy
+                    .retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+fn kind_name(kind: ChunkKind) -> &'static str {
+    match kind {
+        ChunkKind::TextDelta => "text_delta",
+        ChunkKind::ToolCall => "tool_call",
+        ChunkKind::Usage => "usage",
+        ChunkKind::Activity => "activity",
+        ChunkKind::Final => "final",
+        ChunkKind::Error => "error",
+    }
+}
+struct GuardState {
+    chunks: ChunkStream,
+    proxy: Arc<ProxyCore>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    started: std::time::Instant,
+    first_at: Option<std::time::Instant>,
+    last_at: std::time::Instant,
+    route: &'static str,
+    model: String,
+    stream: bool,
+    retries: u32,
+    count: u64,
+    tool_calls: u64,
+    kinds: Vec<String>,
+    done: bool,
+}
+impl GuardState {
+    fn finish(&mut self, status: u16, error_class: Option<&str>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if status >= 500 {
+            self.proxy.record_transport_failure();
+        } else {
+            self.proxy.record_success();
+        }
+        self.proxy.record_flow(Flow {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            ts_secs: flow_now_secs(),
+            route: self.route.to_string(),
+            model: self.model.clone(),
+            stream: self.stream,
+            status,
+            ttft_ms: self
+                .first_at
+                .map(|t| t.duration_since(self.started).as_millis() as u64),
+            duration_ms: self.started.elapsed().as_millis() as u64,
+            chunks: self.count,
+            tool_calls: self.tool_calls,
+            retries: self.retries,
+            error_class: error_class.map(str::to_string),
+            chunk_kinds: std::mem::take(&mut self.kinds),
+        });
+        self.permit.take();
+        self.proxy.release();
+    }
+}
+/// Timeout taxonomy (HAProxy/NGINX): first-byte, idle-between-chunks and
+/// total are separate clocks; idle measures silence, not duration.
+fn guard_chunks(
+    chunks: ChunkStream,
+    state: &ServerState,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    route: &'static str,
+    model: String,
+    stream: bool,
+    retries: u32,
+) -> ChunkStream {
+    let cfg = state.proxy.config.clone();
+    let init = GuardState {
+        chunks,
+        proxy: state.proxy.clone(),
+        permit: Some(permit),
+        started: std::time::Instant::now(),
+        first_at: None,
+        last_at: std::time::Instant::now(),
+        route,
+        model,
+        stream,
+        retries,
+        count: 0,
+        tool_calls: 0,
+        kinds: Vec::new(),
+        done: false,
+    };
+    Box::pin(stream::unfold(init, move |mut st| {
+        let cfg = cfg.clone();
+        async move {
+            if st.done {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            let total_left = cfg
+                .total_timeout
+                .saturating_sub(now.duration_since(st.started));
+            let phase_left = if st.first_at.is_none() {
+                cfg.first_byte_timeout
+                    .saturating_sub(now.duration_since(st.started))
+            } else {
+                cfg.idle_timeout
+                    .saturating_sub(now.duration_since(st.last_at))
+            };
+            let wait = total_left.min(phase_left);
+            match tokio::time::timeout(wait, st.chunks.next()).await {
+                Err(_) => {
+                    st.finish(504, Some("timeout"));
+                    Some((Err(EngineError::with_status(504)), st))
+                }
+                Ok(None) => {
+                    st.finish(200, None);
+                    None
+                }
+                Ok(Some(Err(e))) => {
+                    st.finish(e.status_code, Some("engine"));
+                    Some((Err(e), st))
+                }
+                Ok(Some(Ok(chunk))) => {
+                    if st.first_at.is_none() {
+                        st.first_at = Some(std::time::Instant::now());
+                    }
+                    st.last_at = std::time::Instant::now();
+                    st.count += 1;
+                    if chunk.kind == ChunkKind::ToolCall {
+                        st.tool_calls += 1;
+                    }
+                    if st.kinds.len() < 512 {
+                        st.kinds.push(kind_name(chunk.kind).to_string());
+                    }
+                    Some((Ok(chunk), st))
+                }
+            }
+        }
+    }))
+}
+/// SSE heartbeat `: ping` while the agent thinks; idle timeout in
+/// guard_chunks still kills a dead upstream (ping never masks it).
+fn with_heartbeat(
+    frames: impl futures::Stream<Item = String> + Send + 'static,
+    every: std::time::Duration,
+) -> impl futures::Stream<Item = String> + Send {
+    let frames = Box::pin(frames);
+    stream::unfold((frames, false), move |(mut frames, done)| async move {
+        if done {
+            return None;
+        }
+        match tokio::time::timeout(every, frames.next()).await {
+            Ok(Some(frame)) => Some((frame, (frames, false))),
+            Ok(None) => None,
+            Err(_) => Some((": ping\n\n".to_string(), (frames, false))),
+        }
+    })
 }
 
 // -- OpenAI -------------------------------------------------------------------
@@ -501,12 +754,34 @@ async fn chat_completions(State(state): State<ServerState>, bytes: Bytes) -> Res
         .clone()
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let stream_requested = req.stream;
-    let mut chunks = match state.engine.stream(req).await {
-        Ok(s) => s,
-        Err(e) => return openai_error(status_of(e.status_code), e.safe_message(), "server_error"),
+    let permit = match state.proxy.acquire().await {
+        Ok(p) => p,
+        Err(e) => return gate_error_response(e, false),
     };
+    let (chunks, retries) = match open_turn(&state, &req).await {
+        Ok(v) => v,
+        Err(e) => {
+            state.proxy.release();
+            if e.status_code == 503 {
+                state.proxy.record_transport_failure();
+            }
+            return openai_error(status_of(e.status_code), e.safe_message(), "server_error");
+        }
+    };
+    let mut chunks = guard_chunks(
+        chunks,
+        &state,
+        permit,
+        "/v1/chat/completions",
+        model.clone(),
+        stream_requested,
+        retries,
+    );
     if stream_requested {
-        return sse_response(openai_sse(chunks, model));
+        return sse_response(with_heartbeat(
+            openai_sse(chunks, model),
+            state.proxy.config.heartbeat,
+        ));
     }
     let mut parts = String::new();
     let mut final_text = String::new();
@@ -768,14 +1043,34 @@ async fn messages(State(state): State<ServerState>, _uri: Uri, bytes: Bytes) -> 
         .clone()
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let stream_requested = req.stream;
-    let mut chunks = match state.engine.stream(req).await {
-        Ok(s) => s,
+    let permit = match state.proxy.acquire().await {
+        Ok(p) => p,
+        Err(e) => return gate_error_response(e, true),
+    };
+    let (chunks, retries) = match open_turn(&state, &req).await {
+        Ok(v) => v,
         Err(e) => {
-            return anthropic_error(status_of(e.status_code), e.safe_message(), "server_error")
+            state.proxy.release();
+            if e.status_code == 503 {
+                state.proxy.record_transport_failure();
+            }
+            return anthropic_error(status_of(e.status_code), e.safe_message(), "server_error");
         }
     };
+    let mut chunks = guard_chunks(
+        chunks,
+        &state,
+        permit,
+        "/v1/messages",
+        model.clone(),
+        stream_requested,
+        retries,
+    );
     if stream_requested {
-        return sse_response(anthropic_sse(chunks, model));
+        return sse_response(with_heartbeat(
+            anthropic_sse(chunks, model),
+            state.proxy.config.heartbeat,
+        ));
     }
     let mut parts = String::new();
     let mut final_text = String::new();
@@ -1108,7 +1403,7 @@ mod tests {
             post("/v1/chat/completions", body),
         )
         .await;
-        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache, no-transform");
         let frames = sse_frames(&text);
         assert_eq!(frames.len(), 2, "{text}");
         assert_eq!(frames[0]["object"], "chat.completion.chunk");
@@ -1353,5 +1648,42 @@ mod tests {
             !build_anthropic_request(&json!({})).stream,
             "Anthropic defaults false"
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_health_metrics_flows_replay() {
+        let app = app(FakeEngine::text("hello"));
+        let body = r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, _, _) = send(app.clone(), post("/v1/chat/completions", body)).await;
+        assert_eq!(status, StatusCode::OK);
+        for (path, needle) in [
+            ("/healthz", "breaker"),
+            ("/metrics", "muse_proxy_requests_total"),
+            ("/v1/flows", "chunk_kinds"),
+        ] {
+            let req = HttpRequest::builder()
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, text) = send(app.clone(), req).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(text.contains(needle), "{path}: {text}");
+            assert!(!text.contains("content"), "flow must be redacted: {text}");
+        }
+        let req = HttpRequest::builder()
+            .uri("/v1/flows")
+            .body(Body::empty())
+            .unwrap();
+        let (_, _, text) = send(app.clone(), req).await;
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let id = value["flows"][0]["id"].as_str().unwrap().to_string();
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/v1/flows/{id}/replay"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, text) = send(app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("replay"), "{text}");
     }
 }
