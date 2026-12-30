@@ -50,6 +50,7 @@ use crate::proxy::{
     classify_error, dedicated_session_status, now_unix_ms, FlowCtx, FlowMeta, FlowRecord,
     ProxyOptions, ProxyState, SharedFlowMeta,
 };
+use crate::spend_guard::{MediaSpendGuard, MediaSpendGuardConfig};
 use crate::types::{
     ChatEngine, ChatRequest, ChunkKind, ChunkStream, EngineError, MediaAsset, MediaEngine,
     MediaKind, MediaReference, MediaRequest,
@@ -90,6 +91,9 @@ pub struct ServerState {
     /// Caps simultaneous video generations at 2; excess tasks stay
     /// `queued` inside their spawn. Media never takes the brain gate.
     video_slots: Arc<tokio::sync::Semaphore>,
+    /// Opt-in media spend guard (attempt cap + anti-repeat), checked
+    /// immediately before generation. Disabled unless configured.
+    media_guard: MediaSpendGuard,
 }
 
 fn hash_key(key: &str) -> [u8; 32] {
@@ -125,6 +129,7 @@ impl ServerState {
             media_store: MediaStore::new(),
             video_tasks: VideoTasks::new(),
             video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
+            media_guard: MediaSpendGuard::default(),
         }
     }
 
@@ -148,6 +153,7 @@ impl ServerState {
             media_store: MediaStore::new(),
             video_tasks: VideoTasks::new(),
             video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
+            media_guard: MediaSpendGuard::default(),
         }
     }
 
@@ -155,6 +161,14 @@ impl ServerState {
     /// creation routes answer 503 `media_unavailable`.
     pub fn with_media(mut self, media: Arc<dyn MediaEngine>) -> Self {
         self.media = Some(media);
+        self
+    }
+
+    /// Configure the media spend guard (tests, explicit wiring).
+    /// Production `serve --http` opts in via `MUSE_BRIDGE_MEDIA_SPEND`
+    /// (see `spend_guard.rs`); the default is disabled.
+    pub fn with_media_spend_guard(mut self, config: MediaSpendGuardConfig) -> Self {
+        self.media_guard = MediaSpendGuard::new(config);
         self
     }
 
@@ -182,6 +196,7 @@ impl ServerState {
         )
         .with_proxy_options(ProxyOptions::from_env())
         .with_gateway(ProxyCore::from_env())
+        .with_media_spend_guard(MediaSpendGuardConfig::from_env())
     }
 
     pub fn auth_enabled(&self) -> bool {
@@ -2905,11 +2920,27 @@ fn pick_asset(assets: Vec<MediaAsset>, kind: MediaKind) -> Option<MediaAsset> {
     fallback
 }
 
+/// Spend-guard gate: `Some(response)` refuses the generation before
+/// any quota is spent (429, fixed secret-free body, no prompt echo).
+fn media_spend_gate(state: &ServerState, request: &MediaRequest) -> Option<Response> {
+    state.media_guard.admit(request).err().map(|error| {
+        openai_error_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            &error.message(),
+            "rate_limit_error",
+            error.code(),
+        )
+    })
+}
+
 async fn run_image(state: &ServerState, parsed: ParsedMedia, headers: &HeaderMap) -> Response {
     let engine = match require_media(state) {
         Ok(engine) => engine,
         Err(response) => return response,
     };
+    if let Some(response) = media_spend_gate(state, &parsed.request) {
+        return response;
+    }
     let result = match engine.generate_media(parsed.request).await {
         Ok(result) => result,
         Err(error) => return media_engine_error(error),
@@ -3055,6 +3086,9 @@ async fn videos_create(
         Ok(engine) => engine,
         Err(response) => return response,
     };
+    if let Some(response) = media_spend_gate(&state, &parsed.request) {
+        return response;
+    }
     let now = now_secs();
     let task = VideoTask {
         id: format!("video_{}", uuid::Uuid::new_v4().simple()),
@@ -4031,6 +4065,54 @@ mod tests {
 
     fn fake_png() -> Vec<u8> {
         FakeMediaEngine::default().asset.data
+    }
+
+    #[tokio::test]
+    async fn media_spend_guard_opt_in_cap_and_duplicate() {
+        use crate::spend_guard::MediaSpendGuardConfig;
+        use std::time::Duration;
+        let state = media_state().with_media_spend_guard(MediaSpendGuardConfig {
+            enabled: true,
+            max_attempts: 2,
+            repeat_window: Duration::from_secs(900),
+        });
+        let app = router(state);
+        // First image admitted.
+        let (status, _, _) = send_raw(
+            app.clone(),
+            post("/v1/images/generations", r#"{"prompt":"a cat"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Identical repeat refused before spending, attempt not consumed.
+        let (status, _, bytes) = send_raw(
+            app.clone(),
+            post("/v1/images/generations", r#"{"prompt":"a  cat"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            json_of(&bytes)["error"]["code"],
+            "media_spend_guard_duplicate"
+        );
+        // A video with a different prompt takes the second attempt...
+        let (status, _, _) = send_raw(
+            app.clone(),
+            post("/v1/videos", r#"{"prompt":"a dog running"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // ...and the per-process cap refuses the third generation.
+        let (status, _, bytes) = send_raw(
+            app.clone(),
+            post("/v1/images/generations", r#"{"prompt":"a bird"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json_of(&bytes)["error"]["code"], "media_spend_cap_exceeded");
+        // Reads are never gated.
+        let (status, _, _) = send_raw(app, get_req("/v1/videos")).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

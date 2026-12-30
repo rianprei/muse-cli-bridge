@@ -480,7 +480,12 @@ fn cmd_serve(args: ServeArgs) -> i32 {
     if args.mcp {
         let server =
             bridge_server::McpServer::with_backend(wiring::tool_backend(), wiring::hooks());
-        return match runtime().block_on(bridge_server::serve_mcp_stdio(&server)) {
+        return match runtime().block_on(async {
+            // Sliding hatch_sess renewal: auth/check-only, ~6h, zero
+            // tokens (MUSE_BRIDGE_COOKIE_REFRESH_HOURS=0 disables).
+            let _keepalive = bridge_protocol::spawn_cookie_keepalive();
+            bridge_server::serve_mcp_stdio(&server).await
+        }) {
             Ok(()) => 0,
             Err(_) => {
                 eprintln!("error: internal error");
@@ -503,7 +508,10 @@ fn cmd_serve(args: ServeArgs) -> i32 {
     };
     let state = bridge_server::ServerState::from_env(wiring::chat_engine())
         .with_media(wiring::media_engine());
-    match runtime().block_on(bridge_server::serve_http(addr, state)) {
+    match runtime().block_on(async {
+        let _keepalive = bridge_protocol::spawn_cookie_keepalive();
+        bridge_server::serve_http(addr, state).await
+    }) {
         Ok(()) => 0,
         Err(_) => {
             eprintln!("error: engine unavailable");

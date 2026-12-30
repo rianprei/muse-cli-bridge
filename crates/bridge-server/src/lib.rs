@@ -16,6 +16,7 @@ pub mod http;
 pub mod mcp;
 pub mod proxy;
 pub mod sanitize;
+pub mod spend_guard;
 pub mod tools;
 pub mod types;
 pub mod workflow;
@@ -30,6 +31,7 @@ pub use http::{
 pub use mcp::{serve_mcp_stdio, McpServer, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
 pub use proxy::{FlowRecord, ProxyOptions, ProxyState};
 pub use sanitize::{is_secret_key, redact_text, sanitize};
+pub use spend_guard::{MediaSpendGuard, MediaSpendGuardConfig, SpendGuardError};
 pub use tools::{
     build_tool_registry, tool_names, tool_specs, HookContext, HookPhase, Hooks, Tool, ToolBackend,
     ToolError, ToolRegistry, ToolSpec, HOOK_PHASES,
