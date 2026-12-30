@@ -22,3 +22,7 @@ uuid.workspace = true
 walkdir.workspace = true
 axum.workspace = true
 tower.workspace = true
+# Panel judge + task webhooks (panel.rs): pure-Rust TLS, no C crypto.
+reqwest.workspace = true
+rustls-rustcrypto.workspace = true
+url.workspace = true

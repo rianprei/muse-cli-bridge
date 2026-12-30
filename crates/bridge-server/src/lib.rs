@@ -15,6 +15,7 @@ pub mod client_keys;
 pub mod gateway;
 pub mod http;
 pub mod mcp;
+pub mod panel;
 pub mod proxy;
 pub mod sanitize;
 pub mod spend_guard;
@@ -31,6 +32,7 @@ pub use http::{
     DEFAULT_BIND, DEFAULT_MODEL,
 };
 pub use mcp::{serve_mcp_stdio, McpServer, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
+pub use panel::{PanelConfig, PANEL_MULTI_ACCOUNT_ENV, WEBHOOK_SECRET_ENV};
 pub use proxy::{FlowRecord, ProxyOptions, ProxyState};
 pub use sanitize::{is_secret_key, redact_text, sanitize};
 pub use spend_guard::{MediaSpendGuard, MediaSpendGuardConfig, SpendGuardError};

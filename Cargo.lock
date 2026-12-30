@@ -373,6 +373,8 @@ dependencies = [
  "dirs",
  "futures",
  "regex",
+ "reqwest",
+ "rustls-rustcrypto",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -381,6 +383,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "url",
  "uuid",
  "walkdir",
 ]

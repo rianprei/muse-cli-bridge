@@ -3,6 +3,8 @@
 //! `POST /v1/chat/completions`, `POST /v1/messages`, OpenAI media
 //! (`POST /v1/images/generations|edits`, `POST|GET|DELETE /v1/videos`,
 //! `GET /v1/media/{id}`; injected `MediaEngine`, in-memory store only,
+//! plus `POST /v1/panel` best-of-N + judge and the `/v1/tasks` video
+//! task API with terminal webhooks, see `panel.rs`),
 //! outside the brain gate), loopback default
 //! `127.0.0.1:8765`, optional `MUSE2API_ADMIN_KEY` auth on every route,
 //! fixed secret-free error bodies, SSE streaming and buffered replies.
@@ -55,6 +57,10 @@ use serde_json::{json, Map, Value};
 
 use crate::client_keys::{now_secs as key_now_secs, AdmitError, ClientKeyStore};
 use crate::gateway::{backoff, now_secs as flow_now_secs, Flow, GateError, ProxyConfig, ProxyCore};
+use crate::panel::{
+    deliver_webhook, judge_messages, parse_judge, parse_panel_request, validate_webhook_url,
+    PanelConfig, WEBHOOK_SECRET_ENV,
+};
 use crate::proxy::{
     classify_error, dedicated_session_status, now_unix_ms, FlowCtx, FlowMeta, FlowRecord,
     ProxyOptions, ProxyState, SharedFlowMeta,
@@ -105,6 +111,14 @@ pub struct ServerState {
     media_guard: MediaSpendGuard,
     /// Per-client keys with daily limits + usage (hash-only store).
     client_keys: Arc<ClientKeyStore>,
+    /// Best-of-N panel config; multi-account fan-out is OFF unless
+    /// explicitly enabled (env or builder) AND accounts are injected.
+    panel: PanelConfig,
+    /// Optional extra accounts for the panel: (label, engine). Empty
+    /// by default; the binary crate injects real per-account engines.
+    panel_accounts: Vec<(String, Arc<dyn ChatEngine>)>,
+    /// Optional webhook HMAC secret, memory only, never logged/echoed.
+    webhook_secret: Option<String>,
 }
 
 /// Who admitted a request. Carried in extensions; handlers use it to
@@ -152,6 +166,9 @@ impl ServerState {
             video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
             media_guard: MediaSpendGuard::default(),
             client_keys: Arc::new(ClientKeyStore::in_memory()),
+            panel: PanelConfig::default(),
+            panel_accounts: Vec::new(),
+            webhook_secret: None,
         }
     }
 
@@ -177,6 +194,9 @@ impl ServerState {
             video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
             media_guard: MediaSpendGuard::default(),
             client_keys: Arc::new(ClientKeyStore::in_memory()),
+            panel: PanelConfig::default(),
+            panel_accounts: Vec::new(),
+            webhook_secret: None,
         }
     }
 
@@ -203,6 +223,26 @@ impl ServerState {
 
     pub fn client_keys(&self) -> Arc<ClientKeyStore> {
         self.client_keys.clone()
+    }
+
+    /// Panel config (multi-account fan-out stays off unless this
+    /// enables it and accounts are injected below).
+    pub fn with_panel_config(mut self, panel: PanelConfig) -> Self {
+        self.panel = panel;
+        self
+    }
+
+    /// Inject extra panel accounts. Only used when multi-account is
+    /// enabled; labels are what `accounts: [...]` selects by.
+    pub fn with_panel_accounts(mut self, accounts: Vec<(String, Arc<dyn ChatEngine>)>) -> Self {
+        self.panel_accounts = accounts;
+        self
+    }
+
+    /// Webhook HMAC secret (memory only; never logged or echoed).
+    pub fn with_webhook_secret(mut self, secret: Option<String>) -> Self {
+        self.webhook_secret = secret.filter(|s| !s.is_empty());
+        self
     }
 
     /// Override proxy options (tests, explicit wiring). Production
@@ -234,7 +274,9 @@ impl ServerState {
         )
         .with_proxy_options(ProxyOptions::from_env())
         .with_gateway(ProxyCore::from_env())
-        .with_media_spend_guard(MediaSpendGuardConfig::from_env());
+        .with_media_spend_guard(MediaSpendGuardConfig::from_env())
+        .with_panel_config(PanelConfig::from_env())
+        .with_webhook_secret(std::env::var(WEBHOOK_SECRET_ENV).ok());
         match ClientKeyStore::from_env() {
             Ok(store) => state.with_client_keys(Arc::new(store)),
             Err(reason) => {
@@ -286,6 +328,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/videos", post(videos_create).get(videos_list))
         .route("/v1/videos/{id}", get(videos_get).delete(videos_delete))
         .route("/v1/videos/{id}/content", get(videos_content))
+        .route("/v1/panel", post(panel))
+        .route("/v1/best-of-n", post(panel))
+        .route("/v1/tasks", post(tasks_create).get(tasks_list))
+        .route("/v1/tasks/{id}", get(tasks_get).delete(tasks_delete))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/health", get(health))
@@ -382,12 +428,20 @@ fn required_scope(path: &str) -> Option<&'static str> {
         | "/v1/messages"
         | "/v1/images/generations"
         | "/v1/images/edits"
+        | "/v1/panel"
+        | "/v1/best-of-n"
+        | "/v1/tasks"
         | "/v1/videos" => Some("chat"),
         // healthz/metrics join the health class: a `models` key (the
         // existing DeskDive brain key) satisfies it via scope_satisfied.
         "/health" | "/v1/health" | "/healthz" | "/metrics" => Some("health"),
         _ if path.starts_with("/v1/models/") => Some("models"),
-        _ if path.starts_with("/v1/videos/") || path.starts_with("/v1/media/") => Some("chat"),
+        _ if path.starts_with("/v1/videos/")
+            || path.starts_with("/v1/tasks/")
+            || path.starts_with("/v1/media/") =>
+        {
+            Some("chat")
+        }
         _ if path.starts_with("/v1/proxy/replay/") => Some("chat"),
         _ if path.starts_with("/v1/flows/") && path.ends_with("/replay") => Some("chat"),
         _ => None,
@@ -923,9 +977,15 @@ async fn acquire_brain(state: &ServerState, anthropic: bool) -> Result<BrainPerm
 /// gate; every early exit releases the bulkhead slot and clears a
 /// half-open probe exactly once. A dedicated-session failure arrives
 /// as an error chunk, not a 503, so open_turn never retries it.
+/// `engine`/`brain_gate` exist for the panel: multi-account candidates
+/// run on their own account engine without the primary brain gate
+/// (separate account, separate session); every other caller passes
+/// the primary engine with the gate on, exactly as before.
 #[allow(clippy::too_many_arguments)]
 async fn start_engine(
     state: &ServerState,
+    engine: &Arc<dyn ChatEngine>,
+    brain_gate: bool,
     req: ChatRequest,
     deadline: tokio::time::Instant,
     anthropic: bool,
@@ -933,7 +993,7 @@ async fn start_engine(
     model: &str,
     stream: bool,
     flow_id: &str,
-) -> Result<(BrainPermit, ChunkStream), Response> {
+) -> Result<(Option<BrainPermit>, ChunkStream), Response> {
     let gateway_permit = match tokio::time::timeout_at(deadline, state.gateway.acquire()).await {
         Err(_) => return Err(timeout_response(anthropic)),
         Ok(Err(e)) => return Err(gate_error_response(e, anthropic)),
@@ -947,36 +1007,41 @@ async fn start_engine(
         }
         state.gateway.release();
     };
-    let permit = match tokio::time::timeout_at(deadline, acquire_brain(state, anthropic)).await {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(response)) => {
-            release_gateway(state, true);
-            drop(gateway_permit);
-            return Err(response);
+    let permit = if brain_gate {
+        match tokio::time::timeout_at(deadline, acquire_brain(state, anthropic)).await {
+            Ok(Ok(permit)) => Some(permit),
+            Ok(Err(response)) => {
+                release_gateway(state, true);
+                drop(gateway_permit);
+                return Err(response);
+            }
+            Err(_) => {
+                release_gateway(state, true);
+                drop(gateway_permit);
+                return Err(timeout_response(anthropic));
+            }
         }
-        Err(_) => {
-            release_gateway(state, true);
-            drop(gateway_permit);
-            return Err(timeout_response(anthropic));
-        }
+    } else {
+        None
     };
-    let (chunks, retries) = match tokio::time::timeout_at(deadline, open_turn(state, &req)).await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => {
-            release_gateway(state, e.status_code != 503);
-            drop(gateway_permit);
-            return Err(if anthropic {
-                anthropic_error(status_of(e.status_code), e.safe_message(), "server_error")
-            } else {
-                openai_error(status_of(e.status_code), e.safe_message(), "server_error")
-            });
-        }
-        Err(_) => {
-            release_gateway(state, false);
-            drop(gateway_permit);
-            return Err(timeout_response(anthropic));
-        }
-    };
+    let (chunks, retries) =
+        match tokio::time::timeout_at(deadline, open_turn(state, engine, &req)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                release_gateway(state, e.status_code != 503);
+                drop(gateway_permit);
+                return Err(if anthropic {
+                    anthropic_error(status_of(e.status_code), e.safe_message(), "server_error")
+                } else {
+                    openai_error(status_of(e.status_code), e.safe_message(), "server_error")
+                });
+            }
+            Err(_) => {
+                release_gateway(state, false);
+                drop(gateway_permit);
+                return Err(timeout_response(anthropic));
+            }
+        };
     let chunks = guard_chunks(
         chunks,
         state,
@@ -1320,6 +1385,8 @@ async fn replay_flow(
     let deadline = tokio::time::Instant::now() + state.proxy.options().timeout;
     let (_permit, chunks) = match start_engine(
         &state,
+        &state.engine.clone(),
+        true,
         req,
         deadline,
         anthropic,
@@ -1424,11 +1491,12 @@ fn gate_error_response(err: GateError, anthropic: bool) -> Response {
 /// After any chunk exists this is never called again: no replay, ever.
 async fn open_turn(
     state: &ServerState,
+    engine: &Arc<dyn ChatEngine>,
     req: &ChatRequest,
 ) -> Result<(ChunkStream, u32), EngineError> {
     let mut attempt = 0u32;
     loop {
-        match state.engine.stream(req.clone()).await {
+        match engine.stream(req.clone()).await {
             Ok(chunks) => return Ok((chunks, attempt)),
             Err(e)
                 if e.status_code == 503
@@ -1665,13 +1733,13 @@ impl OpenAiSse {
 fn openai_sse(
     chunks: ChunkStream,
     model: String,
-    permit: BrainPermit,
+    permit: Option<BrainPermit>,
     deadline: tokio::time::Instant,
     meta: SharedFlowMeta,
 ) -> impl futures::Stream<Item = String> + Send {
     let state = OpenAiSse {
         chunks,
-        _permit: Some(permit),
+        _permit: permit,
         deadline,
         meta,
         id: completion_id(),
@@ -1792,6 +1860,8 @@ async fn chat_completions(
         .capture_replay(&ctx.id, "POST", "/v1/chat/completions", &body);
     let (permit, chunks) = match start_engine(
         &state,
+        &state.engine.clone(),
+        true,
         req,
         deadline,
         false,
@@ -1820,6 +1890,279 @@ async fn chat_completions(
         return openai_error(status_of(e.status_code), e.safe_message(), "server_error");
     }
     Json(openai_payload(&model, collected)).into_response()
+}
+
+// -- panel: best-of-N + judge (panel.rs) ------------------------------------
+//
+// Shape inspired by kenxyzt/musemux (MIT), reimplemented: one prompt to
+// N candidates (1..=4), then a judge grades them (scores, winner,
+// reasoning, revision notes). Multi-account fan-out is OFF by default:
+// candidates run sequentially on the primary engine (brain gate on,
+// one ephemeral session id each). Only when the operator enabled it
+// (`MUSE_BRIDGE_PANEL_MULTI_ACCOUNT=1`) AND the binary injected
+// per-account engines do candidates run in parallel, one account each,
+// without the primary brain gate. Asking for `accounts` while it is
+// off is a clear 409, never a silent single-account fake.
+
+struct PanelCandidate {
+    index: usize,
+    account: Option<String>,
+    text: String,
+    error: Option<String>,
+}
+
+/// One buffered panel turn (candidate or judge) through the same
+/// breaker/bulkhead/deadline path as chat. Errors collapse to fixed,
+/// secret-free strings so one dead candidate cannot kill the panel.
+#[allow(clippy::too_many_arguments)]
+async fn run_panel_turn(
+    state: &ServerState,
+    engine: Arc<dyn ChatEngine>,
+    brain_gate: bool,
+    messages: Vec<Value>,
+    model: &str,
+    session_id: String,
+    flow_id: &str,
+    meta: &SharedFlowMeta,
+) -> Result<String, String> {
+    let deadline = tokio::time::Instant::now() + state.proxy.options().timeout;
+    let req = ChatRequest {
+        messages,
+        model: Some(model.to_string()),
+        stream: false,
+        session_id: Some(session_id),
+        ..ChatRequest::default()
+    };
+    let (permit, chunks) = start_engine(
+        state,
+        &engine,
+        brain_gate,
+        req,
+        deadline,
+        false,
+        "/v1/panel",
+        model,
+        false,
+        flow_id,
+    )
+    .await
+    .map_err(|response| format!("engine unavailable ({})", response.status().as_u16()))?;
+    let collected = collect_chunks(chunks, deadline, meta).await;
+    drop(permit);
+    if collected.timed_out {
+        return Err("brain timeout: deadline exceeded".to_string());
+    }
+    if let Some(error) = collected.error {
+        return Err(error.safe_message().to_string());
+    }
+    if collected.text.trim().is_empty() {
+        return Err("empty candidate answer".to_string());
+    }
+    Ok(collected.text)
+}
+
+async fn panel(
+    State(state): State<ServerState>,
+    Extension(ctx): Extension<FlowCtx>,
+    bytes: Bytes,
+) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(body) => body,
+        Err(msg) => return openai_error(StatusCode::BAD_REQUEST, msg, "invalid_request_error"),
+    };
+    let req = match parse_panel_request(&body) {
+        Ok(req) => req,
+        Err(msg) => {
+            return openai_error_code(
+                StatusCode::BAD_REQUEST,
+                msg,
+                "invalid_request_error",
+                "invalid_panel_request",
+            )
+        }
+    };
+    let model = req
+        .model
+        .clone()
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    note_flow(&ctx.meta, &model, false, bytes.len());
+
+    let multi_available = state.panel.multi_account && !state.panel_accounts.is_empty();
+    if !req.accounts.is_empty() && !state.panel.multi_account {
+        return openai_error_code(
+            StatusCode::CONFLICT,
+            "multi-account panel is disabled on this server",
+            "invalid_request_error",
+            "multi_account_disabled",
+        );
+    }
+    if !req.accounts.is_empty() && !multi_available {
+        return openai_error_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "multi-account panel is enabled but no accounts are configured",
+            "server_error",
+            "multi_account_unavailable",
+        );
+    }
+    // Resolve one (label, engine, brain_gate) slot per candidate.
+    let mut slots: Vec<(Option<String>, Arc<dyn ChatEngine>, bool)> = Vec::new();
+    if multi_available {
+        for index in 0..req.n {
+            let label = if req.accounts.is_empty() {
+                state.panel_accounts[index % state.panel_accounts.len()]
+                    .0
+                    .clone()
+            } else {
+                req.accounts[index % req.accounts.len()].clone()
+            };
+            let Some((_, engine)) = state.panel_accounts.iter().find(|(name, _)| *name == label)
+            else {
+                return openai_error_code(
+                    StatusCode::BAD_REQUEST,
+                    "unknown panel account label",
+                    "invalid_request_error",
+                    "unknown_account",
+                );
+            };
+            slots.push((Some(label), engine.clone(), false));
+        }
+    } else {
+        for _ in 0..req.n {
+            slots.push((None, state.engine.clone(), true));
+        }
+    }
+
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let run_candidate =
+        |index: usize, account: Option<String>, engine: Arc<dyn ChatEngine>, brain_gate: bool| {
+            let state = state.clone();
+            let messages = req.messages.clone();
+            let model = model.clone();
+            let flow_id = ctx.id.clone();
+            let meta = ctx.meta.clone();
+            let session_id = format!("panel-{run_id}-{index}");
+            async move {
+                match run_panel_turn(
+                    &state, engine, brain_gate, messages, &model, session_id, &flow_id, &meta,
+                )
+                .await
+                {
+                    Ok(text) => PanelCandidate {
+                        index,
+                        account,
+                        text,
+                        error: None,
+                    },
+                    Err(error) => PanelCandidate {
+                        index,
+                        account,
+                        text: String::new(),
+                        error: Some(error),
+                    },
+                }
+            }
+        };
+    let mut candidates: Vec<PanelCandidate> =
+        if multi_available {
+            futures::future::join_all(slots.into_iter().enumerate().map(
+                |(index, (account, engine, gate))| run_candidate(index, account, engine, gate),
+            ))
+            .await
+        } else {
+            let mut done = Vec::new();
+            for (index, (account, engine, gate)) in slots.into_iter().enumerate() {
+                done.push(run_candidate(index, account, engine, gate).await);
+            }
+            done
+        };
+    candidates.sort_by_key(|candidate| candidate.index);
+
+    let candidate_json: Vec<Value> = candidates
+        .iter()
+        .map(|candidate| {
+            json!({
+                "index": candidate.index,
+                "account": candidate.account,
+                "content": if candidate.error.is_none() {
+                    Value::String(candidate.text.clone())
+                } else {
+                    Value::Null
+                },
+                "error": candidate.error,
+            })
+        })
+        .collect();
+    let successes: Vec<(usize, &str)> = candidates
+        .iter()
+        .filter(|candidate| candidate.error.is_none())
+        .map(|candidate| (candidate.index, candidate.text.as_str()))
+        .collect();
+    if successes.is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": {"message": "all panel candidates failed", "type": "server_error", "code": "panel_failed"},
+                "candidates": candidate_json,
+            })),
+        )
+            .into_response();
+    }
+
+    let verdict = if !req.judge {
+        None
+    } else if successes.len() == 1 {
+        Some(crate::panel::JudgeVerdict {
+            scores: vec![(successes[0].0, 10.0)],
+            winner_index: successes[0].0,
+            reasoning: "only one candidate succeeded".to_string(),
+            revision_notes: String::new(),
+            source: "single",
+        })
+    } else {
+        let judge_text = run_panel_turn(
+            &state,
+            state.engine.clone(),
+            true,
+            judge_messages(&req.prompt_text, req.rubric.as_deref(), &successes),
+            &model,
+            format!("panel-{run_id}-judge"),
+            &ctx.id,
+            &ctx.meta,
+        )
+        .await
+        .unwrap_or_default();
+        Some(parse_judge(&judge_text, &successes))
+    };
+    let winner_index = verdict
+        .as_ref()
+        .map(|verdict| verdict.winner_index)
+        .unwrap_or(successes[0].0);
+    let winner_text = candidates
+        .iter()
+        .find(|candidate| candidate.index == winner_index)
+        .map(|candidate| candidate.text.clone())
+        .unwrap_or_default();
+
+    Json(json!({
+        "id": format!("panel_{}", &run_id[..24]),
+        "object": "panel",
+        "created": now_secs(),
+        "model": model,
+        "n": req.n,
+        "multi_account": multi_available,
+        "candidates": candidate_json,
+        "judge": verdict.as_ref().map(|verdict| json!({
+            "scores": verdict.scores.iter()
+                .map(|(index, score)| json!({"index": index, "score": score}))
+                .collect::<Vec<_>>(),
+            "winner_index": verdict.winner_index,
+            "reasoning": verdict.reasoning,
+            "revision_notes": verdict.revision_notes,
+            "source": verdict.source,
+        })),
+        "winner": {"index": winner_index, "content": winner_text},
+    }))
+    .into_response()
 }
 
 // -- Anthropic ----------------------------------------------------------------
@@ -1891,13 +2234,13 @@ impl AnthropicSse {
 fn anthropic_sse(
     chunks: ChunkStream,
     model: String,
-    permit: BrainPermit,
+    permit: Option<BrainPermit>,
     deadline: tokio::time::Instant,
     meta: SharedFlowMeta,
 ) -> impl futures::Stream<Item = String> + Send {
     let state = AnthropicSse {
         chunks,
-        _permit: Some(permit),
+        _permit: permit,
         deadline,
         meta,
         model,
@@ -2125,6 +2468,8 @@ async fn messages(
         .capture_replay(&ctx.id, "POST", "/v1/messages", &body);
     let (permit, chunks) = match start_engine(
         &state,
+        &state.engine.clone(),
+        true,
         req,
         deadline,
         true,
@@ -2315,6 +2660,11 @@ struct VideoTask {
     media_id: Option<String>,
     /// (message, code); fixed secret-free text only.
     error: Option<(String, String)>,
+    /// Terminal webhook callback; memory only, never echoed or logged.
+    webhook_url: Option<String>,
+    webhook_delivered: Option<bool>,
+    webhook_attempts: u32,
+    webhook_last_status: Option<u16>,
 }
 
 #[derive(Clone, Default)]
@@ -3090,6 +3440,7 @@ struct ParsedMedia {
     request: MediaRequest,
     model: Option<String>,
     response_b64: bool,
+    webhook_url: Option<String>,
 }
 
 fn parse_image_generation(body: &Value) -> Parsed<ParsedMedia> {
@@ -3104,6 +3455,7 @@ fn parse_image_generation(body: &Value) -> Parsed<ParsedMedia> {
     Ok(ParsedMedia {
         model,
         response_b64,
+        webhook_url: None,
         request: MediaRequest {
             kind: MediaKind::Image,
             prompt,
@@ -3171,6 +3523,7 @@ fn parse_image_edit(input: &MediaInput) -> Parsed<ParsedMedia> {
     Ok(ParsedMedia {
         model,
         response_b64,
+        webhook_url: None,
         request: MediaRequest {
             kind: MediaKind::Image,
             prompt,
@@ -3217,9 +3570,27 @@ fn parse_video(input: &MediaInput) -> Parsed<ParsedMedia> {
     media_n(input.raw("n").as_ref())?;
     let size = media_size(input.raw("size").as_ref())?;
     let seconds = media_seconds(input.raw("seconds").as_ref())?;
+    let webhook_url = match input
+        .raw("webhook_url")
+        .or_else(|| input.raw("callback_url"))
+    {
+        None => None,
+        Some(value) if value_is_empty(&value) => None,
+        Some(Value::String(url)) => Some(
+            validate_webhook_url(&url)
+                .map_err(|msg| MediaError::invalid(msg, "invalid_webhook_url"))?,
+        ),
+        Some(_) => {
+            return Err(MediaError::invalid(
+                "webhook_url must be a string URL.",
+                "invalid_webhook_url",
+            ))
+        }
+    };
     Ok(ParsedMedia {
         model,
         response_b64: false,
+        webhook_url,
         request: MediaRequest {
             kind: MediaKind::Video,
             prompt,
@@ -3426,6 +3797,12 @@ fn video_object(task: &VideoTask) -> Value {
         "expires_at": task.expires_at,
         "seconds": seconds.map(|s| s.to_string()),
         "size": size,
+        "webhook": {
+            "configured": task.webhook_url.is_some(),
+            "delivered": task.webhook_delivered,
+            "attempts": task.webhook_attempts,
+            "last_status": task.webhook_last_status,
+        },
         "error": if task.status == VideoStatus::Failed {
             let (message, code) = task.error.clone().unwrap_or_else(|| {
                 ("Video generation failed.".to_string(), "video_generation_failed".to_string())
@@ -3455,13 +3832,26 @@ async fn videos_create(
         Ok(parsed) => parsed,
         Err(error) => return error.response(),
     };
-    let engine = match require_media(&state) {
-        Ok(engine) => engine,
-        Err(response) => return response,
-    };
+    if let Err(response) = require_media(&state) {
+        return response;
+    }
     if let Some(response) = media_spend_gate(&state, &parsed.request) {
         return response;
     }
+    let task = spawn_video_task(&state, parsed);
+    Json(video_object(&task)).into_response()
+}
+
+/// Create + spawn a video task; shared by `/v1/videos` and `/v1/tasks`.
+/// Callers check `require_media` and the spend guard first. Excess
+/// tasks stay `queued` behind the video-slot semaphore; a task deleted
+/// while waiting or running never reaches the engine / discards its
+/// result, and no webhook fires for a deleted task.
+fn spawn_video_task(state: &ServerState, parsed: ParsedMedia) -> VideoTask {
+    let engine = state
+        .media
+        .clone()
+        .expect("callers check require_media first");
     let now = now_secs();
     let task = VideoTask {
         id: format!("video_{}", uuid::Uuid::new_v4().simple()),
@@ -3480,13 +3870,18 @@ async fn videos_create(
         actual_size: None,
         media_id: None,
         error: None,
+        webhook_url: parsed.webhook_url.clone(),
+        webhook_delivered: None,
+        webhook_attempts: 0,
+        webhook_last_status: None,
     };
-    let snapshot = video_object(&task);
+    let snapshot = task.clone();
     let task_id = task.id.clone();
     state.video_tasks.create(task);
     let tasks = state.video_tasks.clone();
     let store = state.media_store.clone();
     let slots = state.video_slots.clone();
+    let webhook_secret = state.webhook_secret.clone();
     let request = parsed.request;
     tokio::spawn(async move {
         // Excess tasks wait here, still `queued`; a task deleted while
@@ -3551,8 +3946,9 @@ async fn videos_create(
                 });
             }
         }
+        fire_task_webhook(tasks.clone(), webhook_secret, task_id.clone());
     });
-    Json(snapshot).into_response()
+    snapshot
 }
 
 async fn videos_list(State(state): State<ServerState>) -> Json<Value> {
@@ -3612,6 +4008,126 @@ async fn videos_delete(State(state): State<ServerState>, Path(id): Path<String>)
             Json(json!({"id": task.id, "object": "video.deleted", "deleted": true})).into_response()
         }
         None => video_not_found(),
+    }
+}
+
+// -- tasks: video task API + terminal webhook (panel.rs) --------------------
+//
+// Shape inspired by lynbyte/muse-gateway (MIT), reimplemented: POST
+// creates a video task, GET polls it, and a terminal webhook callback
+// (`task.completed` / `task.failed`) fires when generation ends. The
+// OpenAI-shaped `/v1/videos` surface above is unchanged and shares the
+// same task store, so an id from either surface polls on both. The
+// webhook URL is stored in memory only: it is never echoed (only
+// configured/delivered/attempts/last_status) and never logged.
+
+fn task_object(task: &VideoTask) -> Value {
+    let mut object = video_object(task);
+    if let Some(map) = object.as_object_mut() {
+        map.insert("object".to_string(), json!("task"));
+        map.insert("type".to_string(), json!("video"));
+        map.insert("video_id".to_string(), json!(task.id));
+        map.insert(
+            "poll_url".to_string(),
+            json!(format!("/v1/tasks/{}", task.id)),
+        );
+        map.insert(
+            "content_url".to_string(),
+            json!(format!("/v1/videos/{}/content", task.id)),
+        );
+    }
+    object
+}
+
+fn task_not_found() -> Response {
+    openai_error_code(
+        StatusCode::NOT_FOUND,
+        "Task not found.",
+        "invalid_request_error",
+        "task_not_found",
+    )
+}
+
+/// Fire the terminal webhook for a finished task, if one was given.
+/// Delivery runs in its own spawn; the outcome is recorded back on the
+/// task (attempts/last status only, never the URL).
+fn fire_task_webhook(tasks: VideoTasks, secret: Option<Arc<str>>, task_id: String) {
+    let Some(task) = tasks.get(&task_id) else {
+        return;
+    };
+    let (Some(url), event) = (
+        task.webhook_url.clone(),
+        match task.status {
+            VideoStatus::Completed => "task.completed",
+            VideoStatus::Failed => "task.failed",
+            VideoStatus::Queued | VideoStatus::InProgress => return,
+        },
+    ) else {
+        return;
+    };
+    let payload = json!({
+        "event": event,
+        "task": task_object(&task),
+    });
+    tokio::spawn(async move {
+        let outcome = deliver_webhook(&url, &payload, secret.as_deref(), event).await;
+        tasks.update(&task_id, |task| {
+            task.webhook_delivered = Some(outcome.delivered);
+            task.webhook_attempts = outcome.attempts;
+            task.webhook_last_status = outcome.last_status;
+        });
+    });
+}
+
+async fn tasks_create(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let parsed = match read_media_input(&headers, &bytes).and_then(|input| {
+        if let Some(kind) = input.raw("type") {
+            if !value_is_empty(&kind) && kind.as_str() != Some("video") {
+                return Err(MediaError::unsupported(
+                    "only type \"video\" tasks are supported.",
+                ));
+            }
+        }
+        parse_video(&input)
+    }) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.response(),
+    };
+    if let Err(response) = require_media(&state) {
+        return response;
+    }
+    if let Some(response) = media_spend_gate(&state, &parsed.request) {
+        return response;
+    }
+    let task = spawn_video_task(&state, parsed);
+    (StatusCode::ACCEPTED, Json(task_object(&task))).into_response()
+}
+
+async fn tasks_list(State(state): State<ServerState>) -> Json<Value> {
+    let data: Vec<Value> = state.video_tasks.list().iter().map(task_object).collect();
+    Json(json!({"object": "list", "data": data}))
+}
+
+async fn tasks_get(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match state.video_tasks.get(&id) {
+        Some(task) => Json(task_object(&task)).into_response(),
+        None => task_not_found(),
+    }
+}
+
+async fn tasks_delete(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match state.video_tasks.remove(&id) {
+        Some(task) => {
+            if let Some(media_id) = &task.media_id {
+                state.media_store.remove(media_id);
+            }
+            Json(json!({"id": task.id, "object": "task.deleted", "deleted": true})).into_response()
+        }
+        None => task_not_found(),
     }
 }
 
@@ -5075,6 +5591,298 @@ mod tests {
             assert_eq!(json_of(&bytes)["id"], id);
             assert_eq!(json_of(&bytes)["object"], "model");
         }
+    }
+
+    // -- panel + tasks -------------------------------------------------------
+
+    /// Candidate replies in order; a judge prompt (recognizable by its
+    /// instruction) gets a fixed JSON verdict picking candidate 1.
+    struct ScriptedEngine {
+        replies: Mutex<VecDeque<String>>,
+    }
+
+    impl ScriptedEngine {
+        fn new(replies: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(replies.iter().map(|r| r.to_string()).collect()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatEngine for ScriptedEngine {
+        async fn stream(&self, req: ChatRequest) -> Result<ChunkStream, EngineError> {
+            let prompt = req
+                .messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = if prompt.contains("judge of a best-of-N panel") {
+                "{\"scores\":[{\"index\":0,\"score\":4},{\"index\":1,\"score\":9}],\
+                 \"winner_index\":1,\"reasoning\":\"second is better\",\
+                 \"revision_notes\":\"tighten it\"}"
+                    .to_string()
+            } else {
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| "extra".to_string())
+            };
+            Ok(Box::pin(stream::iter(vec![
+                Ok(Chunk::text_delta(text.clone())),
+                Ok(Chunk::final_text(text)),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn panel_best_of_n_with_judge_single_account_by_default() {
+        let engine = ScriptedEngine::new(&["first answer", "second answer"]);
+        let app = router(ServerState::new(engine));
+        let (status, _, bytes) =
+            send_raw(app.clone(), post("/v1/panel", r#"{"prompt":"q?","n":2}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+        let value = json_of(&bytes);
+        assert_eq!(value["object"], "panel");
+        assert_eq!(value["multi_account"], false);
+        assert_eq!(value["candidates"][0]["content"], "first answer");
+        assert_eq!(value["candidates"][0]["account"], Value::Null);
+        assert_eq!(value["candidates"][1]["content"], "second answer");
+        assert_eq!(value["judge"]["winner_index"], 1);
+        assert_eq!(value["judge"]["scores"][1]["score"], 9.0);
+        assert_eq!(value["judge"]["source"], "judge");
+        assert_eq!(value["winner"]["content"], "second answer");
+
+        // Asking for accounts while multi-account is off: clear 409,
+        // never a silent single-account fake.
+        let (status, _, bytes) = send_raw(
+            app.clone(),
+            post("/v1/panel", r#"{"prompt":"q?","n":2,"accounts":["a","b"]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json_of(&bytes)["error"]["code"], "multi_account_disabled");
+
+        // Bounds + alias route.
+        let (status, _, _) =
+            send_raw(app.clone(), post("/v1/panel", r#"{"prompt":"q","n":9}"#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, bytes) = send_raw(
+            app,
+            post("/v1/best-of-n", r#"{"prompt":"q?","n":1,"judge":false}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["judge"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn panel_multi_account_only_when_enabled_and_injected() {
+        let state = ServerState::new(ScriptedEngine::new(&[]))
+            .with_panel_config(PanelConfig {
+                multi_account: true,
+            })
+            .with_panel_accounts(vec![
+                (
+                    "a".to_string(),
+                    ScriptedEngine::new(&["from a"]) as Arc<dyn ChatEngine>,
+                ),
+                (
+                    "b".to_string(),
+                    ScriptedEngine::new(&["from b"]) as Arc<dyn ChatEngine>,
+                ),
+            ]);
+        let app = router(state);
+        let (status, _, bytes) = send_raw(
+            app.clone(),
+            post("/v1/panel", r#"{"prompt":"q?","n":2,"accounts":["a","b"]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let value = json_of(&bytes);
+        assert_eq!(value["multi_account"], true);
+        assert_eq!(value["candidates"][0]["account"], "a");
+        assert_eq!(value["candidates"][0]["content"], "from a");
+        assert_eq!(value["candidates"][1]["account"], "b");
+        assert_eq!(value["candidates"][1]["content"], "from b");
+        assert_eq!(value["winner"]["index"], 1);
+
+        let (status, _, bytes) = send_raw(
+            app,
+            post("/v1/panel", r#"{"prompt":"q?","n":1,"accounts":["nope"]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&bytes)["error"]["code"], "unknown_account");
+    }
+
+    #[tokio::test]
+    async fn panel_and_tasks_require_chat_scope() {
+        let state = ServerState::with_admin_key_scopes(
+            Arc::new(FakeEngine::text("x")),
+            Some("test-key".to_string()),
+            Some("models"),
+        )
+        .with_media(Arc::new(FakeMediaEngine::default()));
+        let app = router(state);
+        for path in ["/v1/panel", "/v1/tasks"] {
+            let req = HttpRequest::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer test-key")
+                .body(Body::from(r#"{"prompt":"q"}"#.to_string()))
+                .unwrap();
+            let (status, _, _) = send_raw(app.clone(), req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            let (status, _, _) = send_raw(app.clone(), post(path, r#"{"prompt":"q"}"#)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn video_task_api_with_signed_terminal_webhook() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Local webhook receiver: capture one request, answer 200.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let mut read = 0;
+            loop {
+                let n = socket.read(&mut buf[read..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                read += n;
+                let text = String::from_utf8_lossy(&buf[..read]).to_string();
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let length: usize = text[..split]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    if read >= split + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf[..read]).to_string());
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .await;
+        });
+
+        let state = media_state().with_webhook_secret(Some("hook-secret".to_string()));
+        let app = router(state);
+        let webhook_url = format!("http://127.0.0.1:{port}/hook?token=abc");
+        let body = json!({
+            "type": "video",
+            "prompt": "a cat surfing",
+            "seconds": 5,
+            "webhook_url": webhook_url,
+        })
+        .to_string();
+        let (status, _, bytes) = send_raw(app.clone(), post("/v1/tasks", &body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let created = json_of(&bytes);
+        assert_eq!(created["object"], "task");
+        assert_eq!(created["type"], "video");
+        assert_eq!(created["webhook"]["configured"], true);
+        // The webhook URL (with its token) is never echoed back.
+        assert!(!String::from_utf8_lossy(&bytes).contains("token=abc"));
+        let id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["poll_url"], format!("/v1/tasks/{id}"));
+
+        // Poll until completed AND webhook delivery recorded.
+        let mut task = Value::Null;
+        for _ in 0..100 {
+            let (status, _, bytes) =
+                send_raw(app.clone(), get_req(&format!("/v1/tasks/{id}"))).await;
+            assert_eq!(status, StatusCode::OK);
+            task = json_of(&bytes);
+            if task["status"] == "completed" && task["webhook"]["delivered"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(task["status"], "completed", "{task}");
+        assert_eq!(task["webhook"]["delivered"], true);
+        assert_eq!(task["webhook"]["attempts"], 1);
+        assert_eq!(task["webhook"]["last_status"], 200);
+
+        // Receiver saw the terminal event with a valid HMAC signature.
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("x-bridge-event: task.completed"), "{head}");
+        let expected = format!(
+            "x-bridge-signature: sha256={}",
+            crate::panel::webhook_signature("hook-secret", payload.as_bytes())
+        );
+        assert!(head.to_ascii_lowercase().contains(&expected), "{head}");
+        let payload: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(payload["event"], "task.completed");
+        assert_eq!(payload["task"]["id"], id);
+        assert_eq!(payload["task"]["status"], "completed");
+
+        // Same id polls on the OpenAI surface; content still serves.
+        let (status, _, bytes) = send_raw(app.clone(), get_req(&format!("/v1/videos/{id}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["object"], "video");
+        let (status, _, _) =
+            send_raw(app.clone(), get_req(&format!("/v1/videos/{id}/content"))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Validation: bad webhook URL, non-video type, unknown task.
+        let (status, _, bytes) = send_raw(
+            app.clone(),
+            post(
+                "/v1/tasks",
+                r#"{"prompt":"x","webhook_url":"http://169.254.169.254/hook"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&bytes)["error"]["code"], "invalid_webhook_url");
+        let (status, _, _) = send_raw(
+            app.clone(),
+            post("/v1/tasks", r#"{"type":"image","prompt":"x"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, bytes) = send_raw(app.clone(), get_req("/v1/tasks/task_nope")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_of(&bytes)["error"]["code"], "task_not_found");
+
+        // /v1/videos unchanged: 200 + queued object, webhook optional.
+        let (status, _, bytes) =
+            send_raw(app.clone(), post("/v1/videos", r#"{"prompt":"x"}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+        let video = json_of(&bytes);
+        assert_eq!(video["object"], "video");
+        assert_eq!(video["webhook"]["configured"], false);
+
+        // Delete via tasks surface.
+        let req = HttpRequest::builder()
+            .method("DELETE")
+            .uri(format!("/v1/tasks/{id}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, bytes) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["deleted"], true);
+        let (status, _, _) = send_raw(app, get_req(&format!("/v1/tasks/{id}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[test]
