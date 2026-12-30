@@ -1926,11 +1926,15 @@ async fn run_panel_turn(
     meta: &SharedFlowMeta,
 ) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + state.proxy.options().timeout;
+    // Candidate identity rides in `user` (conversation key), never
+    // `session_id`: that field is a gateway session id and a made-up
+    // panel id is rejected live ("invalid session origin").
     let req = ChatRequest {
         messages,
         model: Some(model.to_string()),
         stream: false,
-        session_id: Some(session_id),
+        user: Some(session_id),
+        dedicated_ok: false,
         ..ChatRequest::default()
     };
     let (permit, chunks) = start_engine(
@@ -5612,6 +5616,12 @@ mod tests {
     #[async_trait::async_trait]
     impl ChatEngine for ScriptedEngine {
         async fn stream(&self, req: ChatRequest) -> Result<ChunkStream, EngineError> {
+            assert!(req.session_id.is_none(), "panel must not invent session ids");
+            assert!(
+                req.user.as_deref().is_some_and(|u| u.starts_with("panel-")),
+                "panel identity rides in user"
+            );
+            assert!(!req.dedicated_ok);
             let prompt = req
                 .messages
                 .iter()
