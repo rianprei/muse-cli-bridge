@@ -14,6 +14,7 @@ use serde_json::json;
 pub struct Router {
     engines: HashMap<String, Arc<dyn Engine>>,
     decision: RouteDecision,
+    noise: Option<Arc<crate::noise::NoiseEngine>>,
 }
 
 impl Router {
@@ -25,7 +26,17 @@ impl Router {
                 .map(|e| (e.name().to_string(), e))
                 .collect(),
             decision,
+            noise: None,
         }
+    }
+    pub fn with_noise_engine(mut self, noise: Arc<crate::noise::NoiseEngine>) -> Self {
+        self.engines
+            .insert("noise".to_string(), noise.clone() as Arc<dyn Engine>);
+        self.noise = Some(noise);
+        self
+    }
+    pub fn noise_engine(&self) -> Option<Arc<crate::noise::NoiseEngine>> {
+        self.noise.clone()
     }
     pub fn engine(&self, name: &str) -> Option<Arc<dyn Engine>> {
         self.engines.get(name).cloned()

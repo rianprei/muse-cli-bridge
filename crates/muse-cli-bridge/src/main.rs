@@ -70,6 +70,11 @@ enum Command {
     /// JSON-lines bridge for the Rust TUI (53 methods, stdio)
     #[command(hide = true)]
     Bridge,
+    /// Per-client API keys for the loopback HTTP surface
+    Keys {
+        #[command(subcommand)]
+        command: KeysCommand,
+    },
     /// Muse device enrolment, daemon and legacy local state
     Device {
         #[command(subcommand)]
@@ -165,6 +170,37 @@ enum HookCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum KeysCommand {
+    /// Create a client key (plaintext shown exactly once)
+    Create {
+        /// Client name, e.g. opencode
+        name: String,
+        /// Max requests per UTC day (omit = unlimited)
+        #[arg(long)]
+        daily_limit: Option<u64>,
+        /// Comma-separated scopes: models,chat,health
+        #[arg(long)]
+        scopes: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List client keys (prefix + usage, never key material)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Per-key usage counters
+    Usage {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a key by id (keeps usage history)
+    Revoke { id: String },
+    /// Delete a key by id
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -506,17 +542,133 @@ fn cmd_serve(args: ServeArgs) -> i32 {
         eprintln!("error: invalid bind address");
         return 1;
     };
-    let state = bridge_server::ServerState::from_env(wiring::chat_engine())
-        .with_media(wiring::media_engine());
-    match runtime().block_on(async {
-        let _keepalive = bridge_protocol::spawn_cookie_keepalive();
-        bridge_server::serve_http(addr, state).await
-    }) {
+    if !addr.ip().is_loopback() {
+        eprintln!("error: http surface is loopback-only (127.0.0.1:8765)");
+        return 1;
+    }
+    match runtime().block_on(wiring::serve_http(addr)) {
         Ok(()) => 0,
         Err(_) => {
             eprintln!("error: engine unavailable");
             1
         }
+    }
+}
+
+/// Local key management over the same hash-only store the HTTP
+/// surface reads. This is how the first key is created without an
+/// admin key; `/admin/keys` covers the same operations over HTTP
+/// once `MUSE2API_ADMIN_KEY` is set. Plaintext prints exactly once.
+fn cmd_keys(command: KeysCommand) -> i32 {
+    let store = match bridge_server::ClientKeyStore::from_env() {
+        Ok(store) => store,
+        Err(reason) => {
+            eprintln!("error: {reason}");
+            return 1;
+        }
+    };
+    let now = bridge_server::client_keys::now_secs();
+    match command {
+        KeysCommand::Create {
+            name,
+            daily_limit,
+            scopes,
+            json,
+        } => {
+            let scopes = scopes
+                .map(|s| s.split(',').map(str::to_string).collect())
+                .unwrap_or_default();
+            match store.create(&name, scopes, daily_limit) {
+                Ok((key, plaintext)) => {
+                    eprintln!("store this key now: it is shown exactly once");
+                    if json {
+                        println!("{}", json_line(&json!({"key": key, "api_key": plaintext})));
+                    } else {
+                        println!("{plaintext}");
+                        eprintln!(
+                            "id={} name={} prefix={}",
+                            key["id"].as_str().unwrap_or("-"),
+                            key["name"].as_str().unwrap_or("-"),
+                            key["prefix"].as_str().unwrap_or("-"),
+                        );
+                    }
+                    0
+                }
+                Err(reason) => {
+                    eprintln!("error: {reason}");
+                    1
+                }
+            }
+        }
+        KeysCommand::List { json } => {
+            let data = store.list_public(now);
+            if json {
+                println!("{}", json_line(&json!({ "data": data })));
+            } else if data.is_empty() {
+                println!("no client keys");
+            } else {
+                for key in &data {
+                    println!(
+                        "{} {} {} revoked={} today={}/{} total={}",
+                        key["id"].as_str().unwrap_or("-"),
+                        key["prefix"].as_str().unwrap_or("-"),
+                        key["name"].as_str().unwrap_or("-"),
+                        key["revoked"],
+                        key["usage"]["requests_today"],
+                        key["usage"]["daily_limit"],
+                        key["usage"]["total_requests"],
+                    );
+                }
+            }
+            0
+        }
+        KeysCommand::Usage { json } => {
+            let usage = store.usage_public(now);
+            if json {
+                println!("{}", json_line(&usage));
+            } else {
+                for row in usage["data"].as_array().cloned().unwrap_or_default() {
+                    println!(
+                        "{} {} today={} errors_today={} total={} remaining={}",
+                        row["key_id"].as_str().unwrap_or("-"),
+                        row["name"].as_str().unwrap_or("-"),
+                        row["usage"]["requests_today"],
+                        row["usage"]["errors_today"],
+                        row["usage"]["total_requests"],
+                        row["usage"]["remaining_today"],
+                    );
+                }
+            }
+            0
+        }
+        KeysCommand::Revoke { id } => match store.update(&id, None, Some(true), None, None) {
+            Ok(Some(_)) => {
+                println!("revoked {id}");
+                0
+            }
+            Ok(None) => {
+                eprintln!("error: key not found");
+                1
+            }
+            Err(reason) => {
+                eprintln!("error: {reason}");
+                1
+            }
+        },
+        KeysCommand::Delete { id } => match store.delete(&id) {
+            Ok(true) => {
+                println!("deleted {id}");
+                0
+            }
+            Ok(false) => {
+                eprintln!("error: key not found");
+                1
+            }
+            Err(reason) => {
+                eprintln!("error: {reason}");
+                1
+            }
+        },
     }
 }
 
@@ -1066,6 +1218,7 @@ fn run(cli: Cli) -> i32 {
         Command::Hook { command } => cmd_hook(command),
         Command::Automation { command } => cmd_automation(command),
         Command::Bridge => wiring::run_bridge_stdio(),
+        Command::Keys { command } => cmd_keys(command),
         Command::Device { command } => cmd_device(command),
     }
 }

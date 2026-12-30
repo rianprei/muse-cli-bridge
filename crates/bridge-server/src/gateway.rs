@@ -33,7 +33,7 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            max_inflight: 4,
+            max_inflight: 6,
             queue_wait: Duration::from_secs(30),
             first_byte_timeout: Duration::from_secs(180),
             idle_timeout: Duration::from_secs(90),

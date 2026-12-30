@@ -18,10 +18,17 @@
 //! cookie header and persisted atomically (0600) to the cookie file;
 //! long-running servers also run a ~6h auth/check-only keep-alive
 //! that spends no tokens and never wakes the VM.
+//! Connections are multiplexed: one reader task per websocket
+//! decrypts and dispatches frames by stream id, so a conversation's
+//! dedicated connection carries its subscribe streams, chat sends,
+//! history polls and native `client.invoke` results concurrently.
+//! That is what makes one-conversation-one-connection (and native
+//! tool calling, see `native_tools.rs`) possible without frames for
+//! one stream being dropped while another exchange waits.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -853,78 +860,175 @@ fn query_string(query: &Value) -> String {
     pairs.join("&")
 }
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
-struct GatewayConnection {
-    ws: WsStream,
-    noise: NoiseTransport,
-    stream: i64,
-    chunks: HashMap<i64, HashMap<u32, Vec<u8>>>,
+type WsSink = futures::stream::SplitSink<WsStream, WsMessage>;
+type FrameTx = tokio::sync::mpsc::UnboundedSender<ServiceFrame>;
+type FrameRx = tokio::sync::mpsc::UnboundedReceiver<ServiceFrame>;
+
+/// One multiplexed gateway connection. A single reader task owns
+/// decryption and dispatches each `ServiceFrame` to the waiter
+/// registered for its stream id; writers serialize encrypt+send so
+/// Noise nonces stay in wire order. Streams that nobody waits on
+/// (a stopped subscription) are dropped by the reader, never queued.
+pub(crate) struct GatewayConnection {
+    writer: Mutex<WsSink>,
+    noise: Arc<std::sync::Mutex<NoiseTransport>>,
+    next_stream: AtomicI64,
+    pending: std::sync::Mutex<HashMap<i64, FrameTx>>,
+    closed: AtomicBool,
+    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
+
 impl GatewayConnection {
-    async fn send_envelope(&mut self, service: i32, frame_bytes: &[u8]) -> Result<(), String> {
+    fn new(ws: WsStream, noise: NoiseTransport) -> Arc<Self> {
+        let (sink, mut source) = ws.split();
+        let conn = Arc::new(Self {
+            writer: Mutex::new(sink),
+            noise: Arc::new(std::sync::Mutex::new(noise)),
+            next_stream: AtomicI64::new(1),
+            pending: std::sync::Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            reader: Mutex::new(None),
+        });
+        let reader_conn = conn.clone();
+        let handle = tokio::spawn(async move {
+            let mut chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
+            loop {
+                let message = match source.next().await {
+                    Some(Ok(message)) => message,
+                    _ => break,
+                };
+                let data = match message {
+                    WsMessage::Binary(data) => data.to_vec(),
+                    WsMessage::Ping(data) => {
+                        let mut writer = reader_conn.writer.lock().await;
+                        let _ = writer.send(WsMessage::Pong(data)).await;
+                        continue;
+                    }
+                    WsMessage::Pong(_) => continue,
+                    WsMessage::Close(_) => break,
+                    _ => continue,
+                };
+                let frame = {
+                    let plaintext = match reader_conn
+                        .noise
+                        .lock()
+                        .map_err(|_| "noise_decrypt".to_string())
+                        .and_then(|mut n| n.decrypt(&data))
+                    {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
+                    let Ok(transport_frame) = NoiseTransportFrame::decode(plaintext.as_slice())
+                    else {
+                        break;
+                    };
+                    let Some(payload) = reassemble_chunk(
+                        &mut chunks,
+                        transport_frame.chunk_id,
+                        transport_frame.chunk_index,
+                        transport_frame.total_chunks,
+                        transport_frame.payload,
+                    ) else {
+                        continue;
+                    };
+                    let Ok(response) = ServiceResponse::decode(payload.as_slice()) else {
+                        break;
+                    };
+                    match ServiceFrame::decode(response.payload.as_slice()) {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    }
+                };
+                let waiter = reader_conn
+                    .pending
+                    .lock()
+                    .ok()
+                    .and_then(|pending| pending.get(&frame.stream_id).cloned());
+                if let Some(waiter) = waiter {
+                    if waiter.send(frame).is_err() {
+                        if let Ok(mut pending) = reader_conn.pending.lock() {
+                            pending.retain(|_, tx| !tx.is_closed());
+                        }
+                    }
+                }
+                // No waiter: a stopped subscription or a late frame
+                // for a finished exchange. Dropped, by design.
+            }
+            reader_conn.closed.store(true, Ordering::Relaxed);
+            if let Ok(mut pending) = reader_conn.pending.lock() {
+                pending.clear();
+            }
+        });
+        if let Ok(mut slot) = conn.reader.try_lock() {
+            *slot = Some(handle);
+        }
+        conn
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+        if let Some(handle) = self.reader.lock().await.take() {
+            handle.abort();
+        }
+        let mut writer = self.writer.lock().await;
+        let _ = writer.close().await;
+    }
+
+    fn unregister(&self, stream_id: i64) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&stream_id);
+        }
+    }
+
+    async fn send_envelope(&self, service: i32, frame_bytes: &[u8]) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("gateway closed".into());
+        }
         let outer = ServiceRequest {
             service,
             payload: frame_bytes.to_vec(),
         };
         let chunk_id = uuid::Uuid::new_v4().as_u128() as i64;
+        // Hold the writer across encrypt+send: Noise transport
+        // nonces are sequential, so ciphertext must hit the wire in
+        // encryption order even with concurrent streams.
+        let mut writer = self.writer.lock().await;
         for frame in chunk_frames(&outer.encode_to_vec(), chunk_id) {
-            let ciphertext = self.noise.encrypt(&frame)?;
+            let ciphertext = self
+                .noise
+                .lock()
+                .map_err(|_| "noise_encrypt".to_string())
+                .and_then(|mut n| n.encrypt(&frame))?;
             tokio::time::timeout(
                 IO_TIMEOUT,
-                self.ws.send(WsMessage::Binary(ciphertext.into())),
+                writer.send(WsMessage::Binary(ciphertext.into())),
             )
             .await
             .map_err(|_| "gateway write timed out".to_string())?
-            .map_err(|_| "gateway write failed".to_string())?;
+            .map_err(|_| {
+                self.closed.store(true, Ordering::Relaxed);
+                "gateway write failed".to_string()
+            })?;
         }
         Ok(())
     }
-    async fn read_service_frame(&mut self, deadline: Instant) -> Result<ServiceFrame, String> {
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("gateway response timed out".into());
-            }
-            let message = tokio::time::timeout(remaining, self.ws.next())
-                .await
-                .map_err(|_| "gateway response timed out".to_string())?
-                .ok_or_else(|| "gateway closed".to_string())?
-                .map_err(|_| "gateway recv failed".to_string())?;
-            let data = match message {
-                WsMessage::Binary(data) => data.to_vec(),
-                WsMessage::Ping(data) => {
-                    let _ = self.ws.send(WsMessage::Pong(data)).await;
-                    continue;
-                }
-                WsMessage::Pong(_) => continue,
-                WsMessage::Close(_) => return Err("gateway closed".into()),
-                _ => continue,
-            };
-            let plaintext = self.noise.decrypt(&data)?;
-            let transport_frame = NoiseTransportFrame::decode(plaintext.as_slice())
-                .map_err(|_| "gateway frame decode".to_string())?;
-            let Some(payload) = reassemble_chunk(
-                &mut self.chunks,
-                transport_frame.chunk_id,
-                transport_frame.chunk_index,
-                transport_frame.total_chunks,
-                transport_frame.payload,
-            ) else {
-                continue;
-            };
-            let response = ServiceResponse::decode(payload.as_slice())
-                .map_err(|_| "gateway response decode".to_string())?;
-            return ServiceFrame::decode(response.payload.as_slice())
-                .map_err(|_| "gateway service frame decode".to_string());
-        }
-    }
-}
-impl GatewayConnection {
+
+    /// Open one stream and register its waiter *before* sending, so
+    /// a fast reply (or an invoke on a fresh subscription) can never
+    /// arrive before anyone is listening.
     async fn open(
-        &mut self,
+        &self,
         method: &str,
         body: Option<&Value>,
         query: Option<&Value>,
-    ) -> Result<i64, String> {
+    ) -> Result<(i64, FrameRx), String> {
         let real = real_method(method);
         let route = route_for(real).ok_or_else(|| "unknown_route".to_string())?;
         let (mut path, query) =
@@ -961,18 +1065,25 @@ impl GatewayConnection {
             body: raw,
             end_body: true,
         };
-        let stream_id = self.stream;
-        self.stream += 1;
+        let stream_id = self.next_stream.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ServiceFrame>();
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(stream_id, tx);
+        }
         let frame = ServiceFrame {
             stream_id,
             kind: Some(service_frame::Kind::Request(request)),
         };
         let service = service_id(route.service.as_deref().unwrap_or("daemon")).unwrap_or(0);
-        self.send_envelope(service, &frame.encode_to_vec()).await?;
-        Ok(stream_id)
+        if let Err(err) = self.send_envelope(service, &frame.encode_to_vec()).await {
+            self.unregister(stream_id);
+            return Err(err);
+        }
+        Ok((stream_id, rx))
     }
+
     async fn exchange(
-        &mut self,
+        &self,
         method: &str,
         body: Option<&Value>,
         query: Option<&Value>,
@@ -981,66 +1092,76 @@ impl GatewayConnection {
         let deadline = Instant::now() + timeout;
         let exchange_started = Instant::now();
         let frame_debug = std::env::var_os("MUSE_BRIDGE_STREAM_DEBUG").is_some();
-        let stream_id = self.open(method, body, query).await?;
-        let mut status: Option<i32> = None;
-        let mut done = false;
-        let mut chunks: Vec<u8> = Vec::new();
-        let mut error_body: Vec<u8> = Vec::new();
-        while !done && Instant::now() < deadline {
-            let frame = self.read_service_frame(deadline).await?;
-            if frame.stream_id != stream_id {
-                continue;
-            }
-            if frame_debug {
-                let (kind, bytes, end) = match &frame.kind {
-                    Some(service_frame::Kind::Response(r)) => {
-                        ("response", r.body.len(), r.end_body)
-                    }
-                    Some(service_frame::Kind::BodyChunk(c)) => {
-                        ("body_chunk", c.data.len(), c.end_body)
-                    }
-                    Some(service_frame::Kind::Reset(_)) => ("reset", 0, true),
-                    _ => ("other", 0, false),
+        let (stream_id, mut rx) = self.open(method, body, query).await?;
+        let result = async {
+            let mut status: Option<i32> = None;
+            let mut done = false;
+            let mut chunks: Vec<u8> = Vec::new();
+            let mut error_body: Vec<u8> = Vec::new();
+            while !done && Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let frame = match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => return Err("gateway closed".to_string()),
+                    Err(_) => return Err("gateway response timed out".to_string()),
                 };
-                eprintln!(
-                    "[stream-debug] exchange method={method} t={:.3}s kind={kind} bytes={bytes} end_body={end}",
-                    exchange_started.elapsed().as_secs_f64()
-                );
+                if frame_debug {
+                    let (kind, bytes, end) = match &frame.kind {
+                        Some(service_frame::Kind::Response(r)) => {
+                            ("response", r.body.len(), r.end_body)
+                        }
+                        Some(service_frame::Kind::BodyChunk(c)) => {
+                            ("body_chunk", c.data.len(), c.end_body)
+                        }
+                        Some(service_frame::Kind::Reset(_)) => ("reset", 0, true),
+                        _ => ("other", 0, false),
+                    };
+                    eprintln!(
+                        "[stream-debug] exchange method={method} t={:.3}s kind={kind} bytes={bytes} end_body={end}",
+                        exchange_started.elapsed().as_secs_f64()
+                    );
+                }
+                match frame.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        status = Some(resp.status);
+                        if (200..300).contains(&resp.status) {
+                            chunks.extend_from_slice(&resp.body);
+                        } else if error_body.len() < 2048 {
+                            error_body.extend_from_slice(&resp.body);
+                        }
+                        done = resp.end_body;
+                    }
+                    Some(service_frame::Kind::BodyChunk(chunk)) if status.is_some() => {
+                        if status.is_some_and(|s| (200..300).contains(&s)) {
+                            chunks.extend_from_slice(&chunk.data);
+                        } else if error_body.len() < 2048 {
+                            error_body.extend_from_slice(&chunk.data);
+                        }
+                        done = chunk.end_body;
+                    }
+                    Some(service_frame::Kind::Reset(_)) => {
+                        return Err("gateway status=-1".into())
+                    }
+                    _ => {}
+                }
             }
-            match frame.kind {
-                Some(service_frame::Kind::Response(resp)) => {
-                    status = Some(resp.status);
-                    if (200..300).contains(&resp.status) {
-                        chunks.extend_from_slice(&resp.body);
-                    } else if error_body.len() < 2048 {
-                        error_body.extend_from_slice(&resp.body);
-                    }
-                    done = resp.end_body;
-                }
-                Some(service_frame::Kind::BodyChunk(chunk)) if status.is_some() => {
-                    if status.is_some_and(|s| (200..300).contains(&s)) {
-                        chunks.extend_from_slice(&chunk.data);
-                    } else if error_body.len() < 2048 {
-                        error_body.extend_from_slice(&chunk.data);
-                    }
-                    done = chunk.end_body;
-                }
-                Some(service_frame::Kind::Reset(_)) => return Err("gateway status=-1".into()),
-                _ => {}
+            match status {
+                None => Err("gateway response timed out".into()),
+                Some(s) if !(200..300).contains(&s) => Err(format!(
+                    "gateway status={s}{}",
+                    gateway_error_detail(&error_body)
+                )),
+                Some(_) if !done => Err("gateway response timed out".into()),
+                Some(_) => Ok(chunks),
             }
         }
-        match status {
-            None => Err("gateway response timed out".into()),
-            Some(s) if !(200..300).contains(&s) => Err(format!(
-                "gateway status={s}{}",
-                gateway_error_detail(&error_body)
-            )),
-            Some(_) if !done => Err("gateway response timed out".into()),
-            Some(_) => Ok(chunks),
-        }
+        .await;
+        self.unregister(stream_id);
+        result
     }
+
     async fn request(
-        &mut self,
+        &self,
         method: &str,
         body: Option<&Value>,
         query: Option<&Value>,
@@ -1689,14 +1810,41 @@ fn tool_names(req: &ChatRequest) -> Vec<String> {
 /// Full prompt for tool-using clients (DeskDive brain): system, history,
 /// tool schemas and an exact reply contract the bridge can parse back
 /// into OpenAI tool_calls. Plain single-user chats keep the raw prompt.
+///
+/// Native mode (`native=true`): tools are registered as
+/// device_commands, so the prompt carries no schemas and no reply
+/// fence — the model calls tools through the native catalog. History
+/// tool calls/results are rendered as plain markers for context.
+#[cfg(test)]
 fn render_prompt(req: &ChatRequest, image_attached: bool) -> String {
-    let tools = req.tools.as_deref().unwrap_or_default();
-    if tools.is_empty() && req.messages.len() <= 1 {
+    render_prompt_mode(req, image_attached, false)
+}
+
+fn render_prompt_mode(req: &ChatRequest, image_attached: bool, native: bool) -> String {
+    let tools = if native {
+        &[][..]
+    } else {
+        req.tools.as_deref().unwrap_or_default()
+    };
+    if tools.is_empty() && req.messages.len() <= 1 && !native {
         return prompt_from(req);
     }
-    let mut out = String::from(
-        "[Brain request via muse-cli-bridge]\nYou are the brain of a desktop-control client. Follow the system instructions and conversation below exactly.\n",
-    );
+    if native && req.messages.len() <= 1 {
+        // Single-turn native: the system prompt still matters, but a
+        // lone user message keeps the raw prompt shape.
+        let has_system = req
+            .messages
+            .iter()
+            .any(|m| m.get("role").and_then(Value::as_str) == Some("system"));
+        if !has_system {
+            return prompt_from(req);
+        }
+    }
+    let mut out = String::from(if native {
+        "[Request via muse-cli-bridge]\nFollow the system instructions and conversation below exactly. Tools are available natively; call them when needed instead of describing actions.\n"
+    } else {
+        "[Brain request via muse-cli-bridge]\nYou are the brain of a desktop-control client. Follow the system instructions and conversation below exactly.\n"
+    });
     if !tools.is_empty() {
         out.push_str("\n## Tools\n");
         for tool in tools {
@@ -1726,10 +1874,22 @@ fn render_prompt(req: &ChatRequest, image_attached: bool) -> String {
             out.push('\n');
         }
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-            out.push_str(&format!(
-                "```tool_calls\n{}\n```\n",
-                Value::Array(calls.clone())
-            ));
+            if native {
+                for call in calls {
+                    let name = call
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .or_else(|| call.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    out.push_str(&format!("[called tool {name}]\n"));
+                }
+            } else {
+                out.push_str(&format!(
+                    "```tool_calls\n{}\n```\n",
+                    Value::Array(calls.clone())
+                ));
+            }
         }
         if role == "tool" {
             if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
@@ -1929,9 +2089,13 @@ pub struct LiveReport {
 pub struct NoiseClient {
     config: NoiseClientConfig,
     auth: NoiseAuth,
-    connection: Mutex<Option<GatewayConnection>>,
+    connection: Mutex<Option<Arc<GatewayConnection>>>,
     connect_lock: Mutex<()>,
     report: Mutex<LiveReport>,
+    /// Bumped on every fresh connection. Native tool registration is
+    /// bound to the connection, so a generation change forces
+    /// re-registration of device_commands.
+    generation: AtomicU64,
 }
 impl NoiseClient {
     pub fn new(config: NoiseClientConfig) -> Self {
@@ -1945,7 +2109,18 @@ impl NoiseClient {
             connection: Mutex::new(None),
             connect_lock: Mutex::new(()),
             report: Mutex::new(LiveReport::default()),
+            generation: AtomicU64::new(0),
         }
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+    pub async fn is_connected(&self) -> bool {
+        self.connection
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|conn| !conn.is_closed())
     }
     pub async fn report(&self) -> LiveReport {
         let mut report = self.report.lock().await.clone();
@@ -1969,13 +2144,17 @@ impl NoiseClient {
             Err(_) => Err("gateway connect timed out".into()),
         }
     }
-    pub async fn ensure_connected(&self) -> Result<(), String> {
-        if self.connection.lock().await.is_some() {
-            return Ok(());
+    pub(crate) async fn ensure_connected(&self) -> Result<Arc<GatewayConnection>, String> {
+        if let Some(conn) = self.connection.lock().await.clone() {
+            if !conn.is_closed() {
+                return Ok(conn);
+            }
         }
         let _guard = self.connect_lock.lock().await;
-        if self.connection.lock().await.is_some() {
-            return Ok(());
+        if let Some(conn) = self.connection.lock().await.clone() {
+            if !conn.is_closed() {
+                return Ok(conn);
+            }
         }
         let mut cookies = load_cookies(&self.config.cookie_path)?;
         let (vm_id, hatch_token) = self
@@ -2044,17 +2223,14 @@ impl NoiseClient {
         let noise = peer.finish()?;
         self.report.lock().await.noise_handshake = true;
         remember_vm_id(&effective_vm);
-        *self.connection.lock().await = Some(GatewayConnection {
-            ws,
-            noise,
-            stream: 1,
-            chunks: HashMap::new(),
-        });
-        Ok(())
+        let conn = GatewayConnection::new(ws, noise);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        *self.connection.lock().await = Some(conn.clone());
+        Ok(conn)
     }
     pub async fn close(&self) {
-        if let Some(mut conn) = self.connection.lock().await.take() {
-            let _ = conn.ws.close(None).await;
+        if let Some(conn) = self.connection.lock().await.take() {
+            conn.close().await;
         }
     }
     /// Auth/check-only cookie keep-alive tick (zero tokens, no wake).
@@ -2102,17 +2278,23 @@ impl NoiseClient {
         body: Option<&Value>,
         query: Option<&Value>,
     ) -> Result<Vec<u8>, String> {
-        self.ensure_connected().await?;
-        let mut guard = self.connection.lock().await;
-        let Some(conn) = guard.as_mut() else {
-            return Err("gateway status=-1".into());
-        };
+        let conn = self.ensure_connected().await?;
         match conn.request(method, body, query).await {
             Ok(raw) => Ok(raw),
             Err(err) => {
-                // A failed exchange leaves a half-consumed stream and an
-                // out-of-sync cipher: drop so the next call reconnects.
-                *guard = None;
+                // Only a dead connection is dropped. A single stream
+                // timing out must not kill the conversation's other
+                // streams (subscribe / pending invoke) on the same
+                // multiplexed connection.
+                if conn.is_closed() {
+                    let mut guard = self.connection.lock().await;
+                    if guard
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &conn))
+                    {
+                        *guard = None;
+                    }
+                }
                 Err(err)
             }
         }
@@ -2178,6 +2360,20 @@ impl NoiseClient {
         }
         Ok(json!({"status": 200, "text": ""}))
     }
+    /// Open a subscription stream on this client's connection and
+    /// return its frame receiver. The caller owns establishment
+    /// proof (first frame) and record forwarding; used by the pool
+    /// so global + session subscriptions share one connection.
+    pub(crate) async fn open_subscription(
+        &self,
+        method: &str,
+        body: &Value,
+    ) -> Result<(Arc<GatewayConnection>, i64, FrameRx), String> {
+        let conn = self.ensure_connected().await?;
+        let (sid, rx) = conn.open(method, Some(body), None).await?;
+        Ok((conn, sid, rx))
+    }
+
     pub async fn subscribe<F>(
         &self,
         method: &str,
@@ -2188,52 +2384,48 @@ impl NoiseClient {
     where
         F: FnMut(Value),
     {
-        self.ensure_connected().await?;
-        let mut guard = self.connection.lock().await;
-        let Some(conn) = guard.as_mut() else {
-            return Err("gateway status=-1".into());
-        };
-        let sid = conn.open(method, Some(body), None).await?;
+        let conn = self.ensure_connected().await?;
+        let (sid, mut rx) = conn.open(method, Some(body), None).await?;
         let mut buf: Vec<u8> = Vec::new();
-        while !stop.load(Ordering::Relaxed) {
-            let frame = match conn
-                .read_service_frame(Instant::now() + Duration::from_millis(250))
-                .await
-            {
-                Ok(frame) => frame,
-                Err(err) if err.contains("timed out") => continue,
-                Err(_) => return Ok(()),
-            };
-            if frame.stream_id != sid {
-                continue;
-            }
-            match frame.kind {
-                Some(service_frame::Kind::Response(resp)) => {
-                    buf.extend_from_slice(&resp.body);
-                    if resp.end_body && buf.is_empty() {
-                        return Ok(());
+        let result = async {
+            while !stop.load(Ordering::Relaxed) {
+                let frame = match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+                {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => return Ok(()),
+                    Err(_) => continue,
+                };
+                match frame.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        buf.extend_from_slice(&resp.body);
+                        if resp.end_body && buf.is_empty() {
+                            return Ok(());
+                        }
                     }
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        buf.extend_from_slice(&chunk.data);
+                    }
+                    Some(service_frame::Kind::Reset(_)) => return Ok(()),
+                    _ => {}
                 }
-                Some(service_frame::Kind::BodyChunk(chunk)) => {
-                    buf.extend_from_slice(&chunk.data);
-                }
-                Some(service_frame::Kind::Reset(_)) => return Ok(()),
-                _ => {}
-            }
-            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line);
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(record) = serde_json::from_str::<Value>(line.trim()) {
-                    if record.is_object() {
-                        on_record(record);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line);
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Ok(record) = serde_json::from_str::<Value>(line.trim()) {
+                        if record.is_object() {
+                            on_record(record);
+                        }
                     }
                 }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        conn.unregister(sid);
+        result
     }
     /// Live proof: auth + upgrade + handshake + one real read. Returns
     /// status/count metadata only.
@@ -2255,11 +2447,578 @@ impl NoiseClient {
     }
 }
 
+// --- connection pool: one conversation = one connection -----------------------
+//
+// Native invokes are routed by connection, not by session
+// (Echiiiro453/muse-gateway, MIT), so each conversation owns a
+// dedicated NoiseClient (its own websocket, node UUID and registered
+// device_commands) for its whole lifetime. Parallel conversations
+// run on parallel connections with zero cross-bleed; turns inside
+// one conversation serialize on the entry's turn lock. Standby
+// entries are pre-warmed (connected + session materialized) and
+// adopted by the next new conversation, then replenished.
+
+pub const MAX_CONNS_ENV: &str = "MUSE_BRIDGE_MAX_CONNS";
+pub const PREWARM_ENV: &str = "MUSE_BRIDGE_PREWARM_N";
+pub const NATIVE_TOOLS_ENV: &str = "MUSE_BRIDGE_NATIVE_TOOLS";
+pub const POOL_WAIT_ENV: &str = "MUSE_BRIDGE_POOL_WAIT_SECS";
+pub const DEVICE_NAME_ENV: &str = "MUSE_BRIDGE_DEVICE_NAME";
+const PENDING_INVOKE_TTL: Duration = Duration::from_secs(15 * 60);
+const INVOKE_COLLECT_WINDOW: Duration = Duration::from_millis(400);
+
+fn env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
+pub fn native_tools_enabled() -> bool {
+    !matches!(
+        std::env::var(NATIVE_TOOLS_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0") | Some("false") | Some("off") | Some("no")
+    )
+}
+
+fn nodes_path() -> PathBuf {
+    if let Ok(raw) = std::env::var("MUSE_BRIDGE_NODES_FILE") {
+        if !raw.trim().is_empty() {
+            return PathBuf::from(raw.trim());
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".config/muse-cli-bridge/gateway-nodes.json")
+}
+
+/// Persistent node UUIDs, one per pool slot. Without persistence the
+/// account would accumulate a new paired device on every restart.
+fn load_or_create_nodes(max_conns: usize) -> Vec<String> {
+    let path = nodes_path();
+    let mut nodes: Vec<String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| {
+            v.get("nodes").and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .filter(|n| uuid::Uuid::parse_str(n).is_ok())
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let mut changed = false;
+    while nodes.len() < max_conns {
+        nodes.push(uuid::Uuid::new_v4().to_string());
+        changed = true;
+    }
+    nodes.truncate(max_conns);
+    if changed {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let payload = json!({"nodes": nodes}).to_string();
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        use std::io::Write;
+        let written = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            file.write_all(payload.as_bytes())?;
+            file.write_all(b"\n")?;
+            std::fs::rename(&tmp, &path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    nodes
+}
+
+struct PoolEntry {
+    client: Arc<NoiseClient>,
+    slot: usize,
+    node_id: String,
+    session_id: Mutex<Option<String>>,
+    turn: Mutex<()>,
+    /// invoke_id -> (command_id, issued_at); the daemon turn stays
+    /// alive awaiting invoke-result while the HTTP client executes.
+    pending: Mutex<HashMap<String, (String, Instant)>>,
+    /// (connection generation, commands fingerprint) last registered.
+    registered: Mutex<Option<(u64, String)>>,
+    records: tokio::sync::broadcast::Sender<Value>,
+    global_sub: Mutex<Option<(u64, Arc<AtomicBool>)>>,
+    session_sub: Mutex<Option<(u64, String, Arc<AtomicBool>)>>,
+    last_used: Mutex<Instant>,
+    in_flight: AtomicBool,
+    standby: AtomicBool,
+}
+
+impl PoolEntry {
+    fn new(client: Arc<NoiseClient>, slot: usize, node_id: String) -> Self {
+        let (records, _) = tokio::sync::broadcast::channel(1024);
+        Self {
+            client,
+            slot,
+            node_id,
+            session_id: Mutex::new(None),
+            turn: Mutex::new(()),
+            pending: Mutex::new(HashMap::new()),
+            registered: Mutex::new(None),
+            records,
+            global_sub: Mutex::new(None),
+            session_sub: Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
+            in_flight: AtomicBool::new(false),
+            standby: AtomicBool::new(false),
+        }
+    }
+    async fn touch(&self) {
+        *self.last_used.lock().await = Instant::now();
+    }
+    async fn pending_len(&self) -> usize {
+        self.pending.lock().await.len()
+    }
+}
+
+pub struct ConnPool {
+    config: NoiseClientConfig,
+    max_conns: usize,
+    prewarm_n: usize,
+    pool_wait: Duration,
+    nodes: Vec<String>,
+    entries: Mutex<HashMap<String, Arc<PoolEntry>>>,
+    standby: Mutex<VecDeque<Arc<PoolEntry>>>,
+}
+
+impl ConnPool {
+    pub fn new(config: NoiseClientConfig) -> Self {
+        let max_conns = env_usize(MAX_CONNS_ENV, 6, 1, 16);
+        Self {
+            config,
+            max_conns,
+            prewarm_n: env_usize(PREWARM_ENV, 2, 0, 16).min(max_conns),
+            pool_wait: Duration::from_secs(env_usize(POOL_WAIT_ENV, 30, 0, 600) as u64),
+            nodes: load_or_create_nodes(max_conns),
+            entries: Mutex::new(HashMap::new()),
+            standby: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub async fn stats(&self) -> Value {
+        json!({
+            "max_conns": self.max_conns,
+            "prewarm_target": self.prewarm_n,
+            "conversations": self.entries.lock().await.len(),
+            "standby": self.standby.lock().await.len(),
+        })
+    }
+
+    fn new_entry(&self, slot: usize) -> Arc<PoolEntry> {
+        Arc::new(PoolEntry::new(
+            Arc::new(NoiseClient::new(self.config.clone())),
+            slot,
+            self.nodes
+                .get(slot)
+                .cloned()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        ))
+    }
+
+    async fn used_slots(&self) -> HashSet<usize> {
+        let mut slots: HashSet<usize> =
+            self.entries.lock().await.values().map(|e| e.slot).collect();
+        slots.extend(self.standby.lock().await.iter().map(|e| e.slot));
+        slots
+    }
+
+    async fn free_slot(&self) -> Option<usize> {
+        let used = self.used_slots().await;
+        (0..self.max_conns).find(|slot| !used.contains(slot))
+    }
+
+    /// Acquire the entry for `key`, adopting a pre-warmed standby or
+    /// evicting the least-recently-used idle conversation when the
+    /// pool is full. Entries with a turn in flight or a pending
+    /// native invoke are never evicted; if everything is busy the
+    /// caller waits up to the pool timeout, then fails clearly
+    /// instead of cross-bleeding into another conversation.
+    async fn acquire(self: &Arc<Self>, key: &str) -> Result<Arc<PoolEntry>, String> {
+        let deadline = Instant::now() + self.pool_wait;
+        loop {
+            if let Some(entry) = self.entries.lock().await.get(key).cloned() {
+                entry.touch().await;
+                return Ok(entry);
+            }
+            // Adopt a standby (pre-warmed connection + session).
+            let adopted = {
+                let mut standby = self.standby.lock().await;
+                standby.pop_front()
+            };
+            if let Some(entry) = adopted {
+                entry.standby.store(false, Ordering::Relaxed);
+                entry.touch().await;
+                self.entries
+                    .lock()
+                    .await
+                    .insert(key.to_string(), entry.clone());
+                self.spawn_replenish();
+                return Ok(entry);
+            }
+            if let Some(slot) = self.free_slot().await {
+                let entry = self.new_entry(slot);
+                self.entries
+                    .lock()
+                    .await
+                    .insert(key.to_string(), entry.clone());
+                return Ok(entry);
+            }
+            // Pool full: evict LRU idle entry.
+            let victim = {
+                let entries = self.entries.lock().await;
+                let mut candidates: Vec<(Instant, String, Arc<PoolEntry>)> = Vec::new();
+                for (k, entry) in entries.iter() {
+                    if !entry.in_flight.load(Ordering::Relaxed) && entry.pending_len().await == 0 {
+                        candidates.push((*entry.last_used.lock().await, k.clone(), entry.clone()));
+                    }
+                }
+                candidates.sort_by_key(|(at, _, _)| *at);
+                candidates.into_iter().next()
+            };
+            if let Some((_, victim_key, victim)) = victim {
+                self.entries.lock().await.remove(&victim_key);
+                let client = victim.client.clone();
+                tokio::spawn(async move { client.close().await });
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    "connection pool busy: all conversations in flight, retry shortly".into(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn spawn_replenish(self: &Arc<Self>) {
+        if self.prewarm_n == 0 {
+            return;
+        }
+        let pool = self.clone();
+        tokio::spawn(async move {
+            pool.prewarm().await;
+        });
+    }
+
+    /// Pre-warm standby entries: connected websocket + materialized
+    /// session, ready for adoption. Failures are logged with a fixed
+    /// line and leave the pool short rather than failing startup.
+    pub async fn prewarm(self: &Arc<Self>) -> usize {
+        let mut warmed = 0;
+        while self.standby.lock().await.len() < self.prewarm_n {
+            let Some(slot) = self.free_slot().await else {
+                break;
+            };
+            let entry = self.new_entry(slot);
+            entry.standby.store(true, Ordering::Relaxed);
+            // Reserve the slot before the slow connect so parallel
+            // acquires/prewarms cannot double-book it.
+            self.standby.lock().await.push_back(entry.clone());
+            let ready = async {
+                entry.client.ensure_connected().await?;
+                let session =
+                    create_session(&entry.client, &format!("muse-cli-bridge #{}", slot + 1))
+                        .await?;
+                *entry.session_id.lock().await = Some(session);
+                Ok::<(), String>(())
+            }
+            .await;
+            match ready {
+                Ok(()) => {
+                    entry.touch().await;
+                    warmed += 1;
+                }
+                Err(err) => {
+                    eprintln!("bridge pool prewarm slot={} failed: {err}", slot + 1);
+                    self.standby
+                        .lock()
+                        .await
+                        .retain(|e| !Arc::ptr_eq(e, &entry));
+                    entry.client.close().await;
+                    break;
+                }
+            }
+        }
+        warmed
+    }
+
+    pub async fn close_all(&self) {
+        let entries: Vec<Arc<PoolEntry>> = {
+            let mut map = self.entries.lock().await;
+            map.drain().map(|(_, e)| e).collect()
+        };
+        let standby: Vec<Arc<PoolEntry>> = self.standby.lock().await.drain(..).collect();
+        for entry in entries.into_iter().chain(standby) {
+            entry.client.close().await;
+        }
+    }
+}
+
+/// Create a fresh gateway session (session.start, live-proven shape)
+/// and name it best-effort.
+async fn create_session(client: &NoiseClient, title: &str) -> Result<String, String> {
+    let raw = client
+        .request_raw(
+            "session.start",
+            Some(&brain_session_start_body(title)),
+            None,
+        )
+        .await?;
+    let parsed = json_body(&raw)?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(format!(
+            "session.start failed: gateway error{}",
+            gateway_error_detail(&raw)
+        ));
+    }
+    let session_id = extract_session_id(&parsed)
+        .ok_or_else(|| "session.start failed: no session id in gateway reply".to_string())?;
+    let _ = client
+        .request_raw(
+            "session.rename",
+            Some(&json!({"session_id": session_id, "title": title})),
+            None,
+        )
+        .await;
+    Ok(session_id)
+}
+
+/// Forward one subscription stream's NDJSON records into the entry
+/// broadcast. Establishment is proven by the first frame: a non-2xx
+/// response status is an error before any record is trusted.
+async fn start_subscription(
+    entry: &Arc<PoolEntry>,
+    body: Value,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let (conn, sid, mut rx) = entry
+        .client
+        .open_subscription("chat.subscribe", &body)
+        .await?;
+    let first = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+        .await
+        .map_err(|_| "subscribe not established".to_string())?
+        .ok_or_else(|| "subscribe closed".to_string())?;
+    let mut initial: Vec<ServiceFrame> = Vec::new();
+    if let Some(service_frame::Kind::Response(resp)) = &first.kind {
+        if !(200..300).contains(&resp.status) {
+            conn.unregister(sid);
+            return Err(format!("subscribe status={}", resp.status));
+        }
+    }
+    initial.push(first);
+    let records = entry.records.clone();
+    tokio::spawn(async move {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut frames: VecDeque<ServiceFrame> = initial.into_iter().collect();
+        loop {
+            let frame = match frames.pop_front() {
+                Some(frame) => frame,
+                None => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => break,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            match frame.kind {
+                Some(service_frame::Kind::Response(resp)) => {
+                    buf.extend_from_slice(&resp.body);
+                    if resp.end_body && buf.is_empty() {
+                        break;
+                    }
+                }
+                Some(service_frame::Kind::BodyChunk(chunk)) => {
+                    buf.extend_from_slice(&chunk.data);
+                }
+                Some(service_frame::Kind::Reset(_)) => break,
+                _ => {}
+            }
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(record) = serde_json::from_str::<Value>(line.trim()) {
+                    if record.is_object() {
+                        let _ = records.send(record);
+                    }
+                }
+            }
+        }
+        conn.unregister(sid);
+    });
+    Ok(())
+}
+
+/// Global subscribe (no session): prerequisite for registering
+/// device_commands; also the stream native invokes may arrive on.
+async fn ensure_global_subscription(entry: &Arc<PoolEntry>) -> Result<(), String> {
+    entry.client.ensure_connected().await?;
+    let generation = entry.client.generation();
+    {
+        let current = entry.global_sub.lock().await;
+        if let Some((gen, stop)) = current.as_ref() {
+            if *gen == generation && !stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    start_subscription(
+        entry,
+        json!({"capabilities": ["delta_stream", "chat_cancel"]}),
+        stop.clone(),
+    )
+    .await?;
+    let mut current = entry.global_sub.lock().await;
+    if let Some((_, old_stop)) = current.replace((generation, stop)) {
+        old_stop.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Per-session subscribe for delta records on this connection.
+async fn ensure_session_subscription(
+    entry: &Arc<PoolEntry>,
+    session_id: &str,
+) -> Result<(), String> {
+    entry.client.ensure_connected().await?;
+    let generation = entry.client.generation();
+    {
+        let current = entry.session_sub.lock().await;
+        if let Some((gen, sid, stop)) = current.as_ref() {
+            if *gen == generation && sid == session_id && !stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    start_subscription(
+        entry,
+        json!({"session_id": session_id, "capabilities": ["delta_stream", "chat_cancel"]}),
+        stop.clone(),
+    )
+    .await?;
+    let mut current = entry.session_sub.lock().await;
+    if let Some((_, _, old_stop)) = current.replace((generation, session_id.to_string(), stop)) {
+        old_stop.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Register the conversation's tools as device_commands on its
+/// dedicated connection. Skipped when neither the toolset nor the
+/// connection generation changed since the last registration.
+async fn ensure_tools_registered(
+    entry: &Arc<PoolEntry>,
+    tools: &[Value],
+) -> Result<Vec<(String, String)>, String> {
+    let (commands, names, collisions) = crate::native_tools::commands_from_tools(tools);
+    for name in &collisions {
+        eprintln!("bridge native_tools command_id collision: tool={name} dropped (first wins)");
+    }
+    if commands.is_empty() {
+        return Err("no registrable tools".into());
+    }
+    ensure_global_subscription(entry).await?;
+    let generation = entry.client.generation();
+    let fingerprint = crate::native_tools::commands_fingerprint(&commands);
+    {
+        let registered = entry.registered.lock().await;
+        if registered.as_ref() == Some(&(generation, fingerprint.clone())) {
+            return Ok(names);
+        }
+    }
+    let base_name = std::env::var(DEVICE_NAME_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "muse-cli-bridge".to_string());
+    let display_name = format!("{base_name} #{}", entry.slot + 1);
+    let body =
+        crate::native_tools::register_capabilities_body(&entry.node_id, &display_name, &commands);
+    let raw = entry
+        .client
+        .request_raw("client.register_capabilities", Some(&body), None)
+        .await?;
+    let parsed = json_body(&raw).unwrap_or_else(|_| json!({}));
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(format!(
+            "register-capabilities failed: gateway error{}",
+            gateway_error_detail(&raw)
+        ));
+    }
+    *entry.registered.lock().await = Some((generation, fingerprint));
+    eprintln!(
+        "bridge native_tools registered slot={} commands={} generation={}",
+        entry.slot + 1,
+        commands.len(),
+        generation
+    );
+    Ok(names)
+}
+
+/// Answer one native invoke on the conversation's connection.
+async fn send_invoke_result(
+    entry: &Arc<PoolEntry>,
+    invoke_id: &str,
+    payload: Option<&str>,
+    error: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let body = crate::native_tools::invoke_result_body(invoke_id, payload, error);
+    let raw = entry
+        .client
+        .request_raw("client.invoke.result", Some(&body), None)
+        .await?;
+    let parsed = json_body(&raw).unwrap_or_else(|_| json!({}));
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(format!(
+            "invoke-result failed: gateway error{}",
+            gateway_error_detail(&raw)
+        ));
+    }
+    Ok(())
+}
+
 // --- engine ------------------------------------------------------------------------
 pub struct NoiseEngine {
     cookie_path: PathBuf,
+    /// Control connection for non-chat routes (lists, raw). Chat
+    /// turns never use it: each conversation owns a pooled
+    /// connection so native invokes cannot cross-bleed.
     client: Arc<NoiseClient>,
-    sub_client: Arc<NoiseClient>,
+    pool: Arc<ConnPool>,
 }
 impl NoiseEngine {
     pub fn new() -> Self {
@@ -2273,12 +3032,20 @@ impl NoiseEngine {
         let cookie_path = config.cookie_path.clone();
         Self {
             cookie_path,
-            sub_client: Arc::new(NoiseClient::new(config.clone())),
+            pool: Arc::new(ConnPool::new(config.clone())),
             client: Arc::new(NoiseClient::new(config)),
         }
     }
     pub fn client(&self) -> Arc<NoiseClient> {
         self.client.clone()
+    }
+    /// Pre-warm standby conversation connections (serve startup).
+    /// Returns how many standbys are ready; never fails startup.
+    pub async fn prewarm(&self) -> usize {
+        self.pool.prewarm().await
+    }
+    pub async fn pool_stats(&self) -> Value {
+        self.pool.stats().await
     }
     async fn list_route(&self, route: &str, keys: &[&str]) -> Result<Vec<Value>, String> {
         let result = self.client.send_payload(&json!({"route": route})).await?;
@@ -2354,10 +3121,18 @@ impl Engine for NoiseEngine {
         "noise"
     }
     fn capabilities(&self) -> BTreeSet<String> {
-        ["chat", "code", "goals", "ideas", "feed", "sessions"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
+        [
+            "chat",
+            "code",
+            "goals",
+            "ideas",
+            "feed",
+            "sessions",
+            "native_tools",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
     }
     async fn health(&self) -> Health {
         if !self.cookie_path.exists() {
@@ -2386,17 +3161,17 @@ impl Engine for NoiseEngine {
         // a history poll observes it; the client sees deltas during the
         // turn, not one burst at the end. Dropping the stream closes
         // the channel and the producer stops polling.
-        let client = self.client.clone();
-        let sub_client = self.sub_client.clone();
+        let pool = self.pool.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Chunk, bridge_core::BridgeError>>(64);
         tokio::spawn(async move {
-            chat_stream(client, sub_client, req, tx).await;
+            chat_stream(pool, req, tx).await;
         });
         Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         }))
     }
     async fn close(&self) {
+        self.pool.close_all().await;
         self.client.close().await;
     }
 }
@@ -2616,25 +3391,93 @@ fn apply_brain_persona(prompt: String, dedicated_name: Option<&str>) -> String {
 
 type ChunkTx = tokio::sync::mpsc::Sender<Result<Chunk, bridge_core::BridgeError>>;
 
-/// One brain turn, streamed: every chunk is pushed to `tx` in the poll
-/// cycle that observes it. Returns early when the receiver is gone
-/// (client disconnect), so a dropped stream stops the history polling
-/// instead of running the turn to completion in the background.
-async fn chat_stream(
-    client: Arc<NoiseClient>,
-    sub_client: Arc<NoiseClient>,
-    req: ChatRequest,
-    tx: ChunkTx,
-) {
-    let allowed_tools = tool_names(&req);
-    // Dedicated brain session: only when the request has no session of
-    // its own and MUSE_BRIDGE_BRAIN_SESSION_NAME is configured. Failure
-    // is an explicit error, never a silent fall into the main chat.
-    let dedicated_name = if req.session_id.is_none() {
+/// Emit collected native tool calls + final preamble text. Pending
+/// invokes were stored when each invoke arrived, so the client's
+/// next request can answer them via invoke-result.
+async fn emit_native_tool_calls(tx: &ChunkTx, calls: Vec<Value>, preamble: &str) {
+    let _ = tx
+        .send(Ok(
+            Chunk::new(ChunkKind::ToolCall).with_data(Value::Array(calls))
+        ))
+        .await;
+    let _ = tx.send(Ok(Chunk::final_text(preamble.to_string()))).await;
+}
+
+/// Entry key for a request: brain conversations pin to the brain,
+/// explicit sessions pin to the session (scoped by principal so two
+/// client keys cannot share an entry), everything else pins to the
+/// stable conversation key (system + first user + scoped user).
+fn entry_key(req: &ChatRequest, dedicated_name: Option<&str>) -> String {
+    if let Some(name) = dedicated_name {
+        return format!("brain:{name}");
+    }
+    if let Some(session_id) = &req.session_id {
+        let scope = match req.user.as_deref() {
+            Some(user) if user.starts_with("key:") => {
+                user.split(':').take(2).collect::<Vec<_>>().join(":")
+            }
+            Some(user) => user.to_string(),
+            None => "open".to_string(),
+        };
+        return format!("session:{scope}:{session_id}");
+    }
+    format!(
+        "conv:{}",
+        crate::native_tools::conversation_key(&req.messages, req.user.as_deref())
+    )
+}
+
+/// One turn, streamed: every chunk is pushed to `tx` in the cycle
+/// that observes it. The conversation acquires its dedicated pooled
+/// connection first (one conversation = one connection); turns of
+/// the same conversation serialize, parallel conversations run on
+/// parallel connections. Returns early when the receiver is gone
+/// (client disconnect), so a dropped stream stops polling instead
+/// of running the turn to completion in the background.
+async fn chat_stream(pool: Arc<ConnPool>, req: ChatRequest, tx: ChunkTx) {
+    // Dedicated brain session: only when the request has no session
+    // of its own, the principal may use it (client keys never), and
+    // MUSE_BRIDGE_BRAIN_SESSION_NAME is configured.
+    let dedicated_name = if req.session_id.is_none() && req.dedicated_ok {
         brain_session_name()
     } else {
         None
     };
+    let key = entry_key(&req, dedicated_name.as_deref());
+    let entry = match pool.acquire(&key).await {
+        Ok(entry) => entry,
+        Err(err) => {
+            let _ = tx
+                .send(Ok(
+                    Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))
+                ))
+                .await;
+            return;
+        }
+    };
+    let _turn_guard = entry.turn.lock().await;
+    entry.in_flight.store(true, Ordering::Relaxed);
+    entry.touch().await;
+    chat_turn(&entry, dedicated_name, req, tx).await;
+    entry.in_flight.store(false, Ordering::Relaxed);
+    entry.touch().await;
+}
+
+async fn chat_turn(
+    entry: &Arc<PoolEntry>,
+    dedicated_name: Option<String>,
+    req: ChatRequest,
+    tx: ChunkTx,
+) {
+    let client = entry.client.clone();
+    let allowed_tools = tool_names(&req);
+    let conv_tag = crate::native_tools::conversation_key(&req.messages, req.user.as_deref());
+    let conv_tag = &conv_tag[..8];
+    // Session resolution: explicit > dedicated brain > the entry's
+    // materialized session (pre-warmed or created earlier) > a fresh
+    // session for tool/multi-turn/user-scoped conversations. A plain
+    // single-turn chat with no session keeps the legacy main chat.
+    let needs_session = !allowed_tools.is_empty() || req.messages.len() > 1 || req.user.is_some();
     let effective_session_id = match &req.session_id {
         Some(id) => Some(id.clone()),
         None => match &dedicated_name {
@@ -2652,8 +3495,72 @@ async fn chat_stream(
                     return;
                 }
             },
-            None => None,
+            None => {
+                let existing = entry.session_id.lock().await.clone();
+                match existing {
+                    Some(id) => Some(id),
+                    None if needs_session => {
+                        match create_session(&client, &format!("muse-cli-bridge conv {conv_tag}"))
+                            .await
+                        {
+                            Ok(id) => {
+                                *entry.session_id.lock().await = Some(id.clone());
+                                Some(id)
+                            }
+                            Err(err) => {
+                                eprintln!("bridge session create failed conv={conv_tag}: {err}");
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            }
         },
+    };
+    if let Some(id) = &effective_session_id {
+        *entry.session_id.lock().await = Some(id.clone());
+    }
+    // Native tool calling decision. Continuation: trailing tool
+    // results matching pending invokes answer the daemon turn that
+    // is still alive. Fresh native: register device_commands on
+    // this conversation's connection. Any native setup failure
+    // before the send falls back to the fenced emulation, loudly
+    // in the log, never silently.
+    let trailing = crate::native_tools::trailing_tool_results(&req.messages);
+    {
+        let mut pending = entry.pending.lock().await;
+        pending.retain(|_, (_, at)| at.elapsed() < PENDING_INVOKE_TTL);
+    }
+    let pending_ids: HashSet<String> = entry.pending.lock().await.keys().cloned().collect();
+    let continuation: Vec<(String, String)> = trailing
+        .iter()
+        .filter(|(id, _)| pending_ids.contains(id))
+        .cloned()
+        .collect();
+    let mut native = false;
+    let mut native_names: Vec<(String, String)> = Vec::new();
+    let mut is_continuation = false;
+    if !allowed_tools.is_empty() && native_tools_enabled() && effective_session_id.is_some() {
+        match ensure_tools_registered(entry, &req.tools.clone().unwrap_or_default()).await {
+            Ok(names) => {
+                native = true;
+                native_names = names;
+                is_continuation = !continuation.is_empty() && continuation.len() == trailing.len();
+            }
+            Err(err) => {
+                eprintln!(
+                    "bridge native_tools fallback conv={conv_tag} reason={err} (emulated fence)"
+                );
+            }
+        }
+    }
+    // In native mode the reply text carries no fence: stream and
+    // finalize it raw. Emulated mode keeps the fence contract.
+    let mut text_tools: Vec<String> = if native {
+        Vec::new()
+    } else {
+        allowed_tools.clone()
     };
     // Vision: latest screenshot rides as a gateway image item
     // ({type:image, mime_type, data_base64}); invalid images degrade
@@ -2662,7 +3569,7 @@ async fn chat_stream(
         Ok(image) => (image, None),
         Err(err) => (None, Some(err)),
     };
-    let mut prompt = render_prompt(&req, image.is_some());
+    let mut prompt = render_prompt_mode(&req, image.is_some(), native);
     if image.is_some() && !prompt.contains("screenshot attached") {
         prompt.push_str(
             "\n[screenshot attached to this chat as an image item: look at it before deciding]",
@@ -2721,46 +3628,68 @@ async fn chat_stream(
     let mut emitted: HashMap<i64, String> = HashMap::new();
     let mut emitted_total = String::new();
     let mut frozen: HashSet<i64> = HashSet::new();
-    // Subscribe phase setup: chat.subscribe pushes real delta records
-    // (delta.message_start / delta.text_append / delta.message_done,
-    // ~25ms cadence, proven live 2026-12-26) while chat.history only
-    // exposes a frozen fragment then the completed text. Subscribe
-    // must be established before chat.send so no delta is missed; if
-    // it cannot establish, the history poll below still runs.
+    // Subscribe phase setup: chat.subscribe pushes real delta
+    // records (delta.message_start / delta.text_append /
+    // delta.message_done, ~25ms cadence, proven live 2026-12-26)
+    // and native client.invoke events, while chat.history only
+    // exposes a frozen fragment then the completed text. Both the
+    // global subscription (native registration/invokes) and the
+    // per-session subscription live on this conversation's own
+    // connection and forward into the entry broadcast; the turn
+    // receiver is created before establishment so nothing is
+    // missed, then pre-send records are drained.
     let stream_debug = std::env::var_os("MUSE_BRIDGE_STREAM_DEBUG").is_some();
-    let mut subscribe_stop: Option<Arc<AtomicBool>> = None;
-    let mut records: Option<tokio::sync::mpsc::UnboundedReceiver<Value>> = None;
+    let mut records: Option<tokio::sync::broadcast::Receiver<Value>> = None;
     if let Some(session_id) = &effective_session_id {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (rec_tx, mut rec_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-        let sub = sub_client.clone();
-        let stop_task = stop.clone();
-        let sub_body = json!({"session_id": session_id});
-        tokio::spawn(async move {
-            let _ = sub
-                .subscribe(
-                    "chat.subscribe",
-                    &sub_body,
-                    move |record| {
-                        let _ = rec_tx.send(record);
-                    },
-                    &stop_task,
-                )
-                .await;
-        });
-        // First record (snapshot/status) proves the subscription is
-        // live. Drain pre-send records: only this turn's deltas count.
-        match tokio::time::timeout(Duration::from_secs(4), rec_rx.recv()).await {
-            Ok(Some(_)) => {
-                while rec_rx.try_recv().is_ok() {}
-                subscribe_stop = Some(stop);
-                records = Some(rec_rx);
+        let mut rx = entry.records.subscribe();
+        let mut established = true;
+        if native {
+            if let Err(err) = ensure_global_subscription(entry).await {
+                eprintln!("bridge native_tools global subscribe failed conv={conv_tag}: {err}");
+                established = false;
             }
-            _ => {
-                stop.store(true, Ordering::Relaxed);
+        }
+        if established {
+            if let Err(err) = ensure_session_subscription(entry, session_id).await {
                 if stream_debug {
-                    eprintln!("[stream-debug] subscribe not established; history fallback");
+                    eprintln!("[stream-debug] subscribe not established: {err}; history fallback");
                 }
+                established = false;
+            }
+        }
+        if established {
+            // Drain pre-send records: only this turn's deltas count.
+            while rx.try_recv().is_ok() {}
+            records = Some(rx);
+        } else if native && !is_continuation {
+            // Native without a live invoke stream would hang the
+            // daemon turn: fall back to emulation before sending.
+            // (Continuation already registered; its invoke-result
+            // still goes out and history reconciles the reply.)
+            eprintln!(
+                "bridge native_tools fallback conv={conv_tag} reason=subscribe (emulated fence)"
+            );
+            native = false;
+            text_tools = allowed_tools.clone();
+            // Re-render with the fence contract the parser expects.
+            let mut prompt = render_prompt_mode(&req, image.is_some(), false);
+            if image.is_some() && !prompt.contains("screenshot attached") {
+                prompt.push_str(
+                    "\n[screenshot attached to this chat as an image item: look at it before deciding]",
+                );
+            }
+            let prompt = apply_brain_persona(prompt, dedicated_name.as_deref());
+            let mut items = vec![json!({"type": "text", "text": prompt})];
+            if let Some(image) = &image {
+                items.push(json!({
+                    "type": "image",
+                    "mime_type": image.mime_type,
+                    "data_base64": image.data_base64,
+                }));
+            }
+            body = json!({"items": items});
+            if let Some(id) = &effective_session_id {
+                body["session_id"] = json!(id);
             }
         }
     }
@@ -2768,16 +3697,70 @@ async fn chat_stream(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let send_raw = match client.request_raw("chat.send", Some(&body), None).await {
-        Ok(raw) => raw,
-        Err(err) => {
-            eprintln!("brain chat.send failed: {err}");
-            let _ = tx
-                .send(Ok(
-                    Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))
-                ))
-                .await;
-            return;
+    let send_raw = if is_continuation {
+        // Answer the still-live daemon turn with the client's tool
+        // results on the same connection, then listen for its
+        // continuation (final text or the next invoke).
+        let mut sent = 0usize;
+        let mut failure: Option<String> = None;
+        for (invoke_id, result_text) in &continuation {
+            match send_invoke_result(entry, invoke_id, Some(result_text), None).await {
+                Ok(()) => {
+                    sent += 1;
+                    entry.pending.lock().await.remove(invoke_id);
+                    eprintln!(
+                        "bridge native_tools invoke-result conv={conv_tag} invoke={} ok=true",
+                        &invoke_id[..invoke_id.len().min(8)]
+                    );
+                }
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            }
+        }
+        match failure {
+            None => Vec::new(),
+            Some(err) if sent == 0 => {
+                // Nothing was accepted: the daemon turn is gone.
+                // Fall through to a fresh turn carrying the results
+                // in history instead of losing them.
+                eprintln!(
+                    "bridge native_tools continuation failed conv={conv_tag}: {err} (fresh turn)"
+                );
+                match client.request_raw("chat.send", Some(&body), None).await {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        let _ = tx
+                            .send(Ok(
+                                Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))
+                            ))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            Some(err) => {
+                let _ = tx
+                    .send(Ok(
+                        Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))
+                    ))
+                    .await;
+                return;
+            }
+        }
+    } else {
+        match client.request_raw("chat.send", Some(&body), None).await {
+            Ok(raw) => raw,
+            Err(err) => {
+                eprintln!("brain chat.send failed: {err}");
+                let _ = tx
+                    .send(Ok(
+                        Chunk::new(ChunkKind::Error).with_data(json!({"error": err}))
+                    ))
+                    .await;
+                return;
+            }
         }
     };
     let mut seen: HashMap<i64, String> = HashMap::new();
@@ -2790,12 +3773,15 @@ async fn chat_stream(
     // Subscribe consumption: forward text_append deltas as they land.
     // Any exit other than message_done / disconnect falls through to
     // the history poll, which reconciles against `emitted`.
-    if let (Some(mut rec_rx), Some(stop)) = (records.take(), subscribe_stop.take()) {
+    let mut collected_calls: Vec<Value> = Vec::new();
+    if let Some(mut rec_rx) = records.take() {
         let session_id = effective_session_id.clone().unwrap_or_default();
         let mut accepted: HashSet<String> = HashSet::new();
         let mut accumulated: HashMap<String, String> = HashMap::new();
         let mut message_seq: HashMap<String, i64> = HashMap::new();
         let mut saw_start = false;
+        let mut seen_invokes: HashSet<String> = HashSet::new();
+        let mut invoke_collect_until: Option<Instant> = None;
         let phase_started = Instant::now();
         let mut last_record = Instant::now();
         let subscribe_deadline = Instant::now() + CHAT_POLL_TIMEOUT;
@@ -2813,18 +3799,32 @@ async fn chat_stream(
             if Instant::now() >= subscribe_deadline || idle_since.elapsed() >= idle_limit {
                 break 'subscribe;
             }
-            let record = match tokio::time::timeout(Duration::from_millis(250), rec_rx.recv()).await
+            if let Some(until) = invoke_collect_until {
+                if Instant::now() >= until && !collected_calls.is_empty() {
+                    emit_native_tool_calls(
+                        &tx,
+                        std::mem::take(&mut collected_calls),
+                        &emitted_total.clone(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let record = match tokio::time::timeout(Duration::from_millis(100), rec_rx.recv()).await
             {
-                Ok(Some(record)) => record,
-                Ok(None) => break 'subscribe,
+                Ok(Ok(record)) => record,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue 'subscribe,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break 'subscribe,
                 Err(_) => continue 'subscribe,
             };
             last_record = Instant::now();
             let event = record.get("event").and_then(Value::as_str).unwrap_or("");
             let payload = record.get("payload").cloned().unwrap_or_else(|| json!({}));
-            if let Some(sid) = payload.get("session_id").and_then(Value::as_str) {
-                if sid != session_id {
-                    continue 'subscribe;
+            if event != "client.invoke" {
+                if let Some(sid) = payload.get("session_id").and_then(Value::as_str) {
+                    if sid != session_id {
+                        continue 'subscribe;
+                    }
                 }
             }
             let followup = |value: Option<&Value>| match value {
@@ -2878,7 +3878,7 @@ async fn chat_stream(
                     full.push_str(text);
                     let seq = message_seq.get(id).copied().unwrap_or(0);
                     if seq > 0 && !frozen.contains(&seq) {
-                        let target = streamable_prefix(full, &allowed_tools);
+                        let target = streamable_prefix(full, &text_tools);
                         let already = emitted.get(&seq).cloned().unwrap_or_default();
                         match target.strip_prefix(&already) {
                             Some(delta) if !delta.is_empty() => {
@@ -2887,7 +3887,6 @@ async fn chat_stream(
                                 emitted_total.push_str(&delta);
                                 let chunk = Chunk::text_delta(delta).with_data(json!({"seq": seq}));
                                 if tx.send(Ok(chunk)).await.is_err() {
-                                    stop.store(true, Ordering::Relaxed);
                                     return;
                                 }
                             }
@@ -2913,19 +3912,97 @@ async fn chat_stream(
                             full = transcript.to_string();
                         }
                     }
-                    stop.store(true, Ordering::Relaxed);
+                    if !collected_calls.is_empty() {
+                        let preamble = if emitted_total.is_empty() {
+                            full.clone()
+                        } else {
+                            emitted_total.clone()
+                        };
+                        emit_native_tool_calls(
+                            &tx,
+                            std::mem::take(&mut collected_calls),
+                            &preamble,
+                        )
+                        .await;
+                        return;
+                    }
                     if full.is_empty() && emitted_total.is_empty() {
                         // Let the history poll decide (empty reply vs
                         // a final the subscription did not carry).
                         break 'subscribe;
                     }
                     let already = emitted.get(&seq).cloned().unwrap_or_default();
-                    for chunk in final_chunks_reconciled(full, seq, &allowed_tools, &already) {
+                    for chunk in final_chunks_reconciled(full, seq, &text_tools, &already) {
                         if tx.send(Ok(chunk)).await.is_err() {
                             return;
                         }
                     }
                     return;
+                }
+                "client.invoke" => {
+                    if !native {
+                        continue 'subscribe;
+                    }
+                    let Some(invoke) = crate::native_tools::parse_invoke(&record) else {
+                        continue 'subscribe;
+                    };
+                    if !seen_invokes.insert(invoke.invoke_id.clone()) {
+                        continue 'subscribe;
+                    }
+                    // Foreign-session invoke (another client of the
+                    // account seeing our paired node): reject it so
+                    // its turn does not hang, never execute it here.
+                    if let Some(sid) = &invoke.session_id {
+                        if sid != &session_id {
+                            eprintln!(
+                                "bridge native_tools invoke rejected conv={conv_tag} invoke={} reason=foreign_session",
+                                &invoke.invoke_id[..invoke.invoke_id.len().min(8)]
+                            );
+                            let _ = send_invoke_result(
+                                entry,
+                                &invoke.invoke_id,
+                                None,
+                                Some(("foreign_session", "invoke belongs to another session")),
+                            )
+                            .await;
+                            continue 'subscribe;
+                        }
+                    }
+                    let Some((_, original)) = native_names
+                        .iter()
+                        .find(|(cid, _)| cid == &invoke.command_id)
+                    else {
+                        eprintln!(
+                            "bridge native_tools invoke rejected conv={conv_tag} invoke={} reason=unknown_command",
+                            &invoke.invoke_id[..invoke.invoke_id.len().min(8)]
+                        );
+                        let _ = send_invoke_result(
+                            entry,
+                            &invoke.invoke_id,
+                            None,
+                            Some((
+                                "unknown_command",
+                                "command not registered for this conversation",
+                            )),
+                        )
+                        .await;
+                        continue 'subscribe;
+                    };
+                    eprintln!(
+                        "bridge native_tools invoke conv={conv_tag} invoke={} command={}",
+                        &invoke.invoke_id[..invoke.invoke_id.len().min(8)],
+                        invoke.command_id
+                    );
+                    entry.pending.lock().await.insert(
+                        invoke.invoke_id.clone(),
+                        (invoke.command_id.clone(), Instant::now()),
+                    );
+                    collected_calls
+                        .push(crate::native_tools::invoke_to_tool_call(&invoke, original));
+                    // Collect parallel invokes briefly before
+                    // returning the batch to the client.
+                    invoke_collect_until = Some(Instant::now() + INVOKE_COLLECT_WINDOW);
+                    saw_start = true;
                 }
                 "agent.status" => {
                     if let Some(text) = payload.get("activity_text").and_then(Value::as_str) {
@@ -2935,7 +4012,6 @@ async fn chat_stream(
                                 "title": text,
                             }));
                             if tx.send(Ok(chunk)).await.is_err() {
-                                stop.store(true, Ordering::Relaxed);
                                 return;
                             }
                         }
@@ -2944,10 +4020,13 @@ async fn chat_stream(
                 _ => {}
             }
         }
-        stop.store(true, Ordering::Relaxed);
         if stream_debug {
             eprintln!("[stream-debug] subscribe phase ended; history fallback");
         }
+    }
+    if !collected_calls.is_empty() {
+        emit_native_tool_calls(&tx, collected_calls, &emitted_total.clone()).await;
+        return;
     }
     let turn_started = Instant::now();
     let mut cycle: u64 = 0;
@@ -2987,7 +4066,7 @@ async fn chat_stream(
                         sent_final += 1;
                         changed = true;
                         let already = emitted.get(&seq).cloned().unwrap_or_default();
-                        for chunk in final_chunks_reconciled(text, seq, &allowed_tools, &already) {
+                        for chunk in final_chunks_reconciled(text, seq, &text_tools, &already) {
                             if chunk.kind == ChunkKind::TextDelta {
                                 emitted_total.push_str(&chunk.text);
                             }
@@ -3002,7 +4081,7 @@ async fn chat_stream(
                         seen.insert(seq, text.clone());
                         changed = true;
                         if !frozen.contains(&seq) {
-                            let target = streamable_prefix(&text, &allowed_tools);
+                            let target = streamable_prefix(&text, &text_tools);
                             let already = emitted.get(&seq).cloned().unwrap_or_default();
                             match target.strip_prefix(&already) {
                                 Some(delta) if !delta.is_empty() => {
@@ -3075,7 +4154,7 @@ async fn chat_stream(
         match reply_from_raw(&send_raw, baseline) {
             Some((text, seq)) => {
                 let already = emitted.get(&seq).cloned().unwrap_or_default();
-                for chunk in final_chunks_reconciled(text, seq, &allowed_tools, &already) {
+                for chunk in final_chunks_reconciled(text, seq, &text_tools, &already) {
                     if tx.send(Ok(chunk)).await.is_err() {
                         return;
                     }
@@ -3511,6 +4590,24 @@ mod tests {
         let body = brain_session_start_body("DeskDive");
         assert_eq!(body["method"], "/api/session/start");
         assert_eq!(body["params"]["title"], "DeskDive");
+    }
+
+    #[test]
+    fn entry_key_isolates_conversations_and_client_keys() {
+        let mut req = ChatRequest {
+            messages: vec![json!({"role": "user", "content": "hi"})],
+            user: Some("key:key_1:alice".to_string()),
+            ..ChatRequest::default()
+        };
+        let a = entry_key(&req, None);
+        req.user = Some("key:key_2:alice".to_string());
+        assert_ne!(a, entry_key(&req, None));
+        // Explicit session is scoped by client key too.
+        req.session_id = Some("sess-1".to_string());
+        let s1 = entry_key(&req, None);
+        req.user = Some("key:key_1:alice".to_string());
+        assert_ne!(s1, entry_key(&req, None));
+        assert_eq!(entry_key(&req, Some("brain")), "brain:brain");
     }
 
     #[test]

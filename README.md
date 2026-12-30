@@ -213,14 +213,72 @@ reimplemented in Rust. Timeout: `MUSE_BRIDGE_MEDIA_TIMEOUT_SECS`
 (default 240, clamped 30..=900). Media routes sit in the `chat` auth scope,
 so an existing scoped admin key keeps working.
 
-Authentication is optional: with `MUSE2API_ADMIN_KEY` unset or empty the HTTP
-surface is open for local/offline use. Set `MUSE2API_ADMIN_KEY` to a non-empty
-value and **every** route requires either `Authorization: Bearer <key>` or
-`x-api-key: <key>`; other requests get a fixed 401 body. The key is read once at
-server startup, compared in constant time and never logged or echoed. Keep the
-default loopback bind regardless; put an authenticating reverse proxy in front
-if remote access is needed. Error responses use fixed, status-keyed messages and
-never echo upstream exception text.
+Authentication is optional: with `MUSE2API_ADMIN_KEY` unset or empty and no
+client keys configured, the HTTP surface is open for local/offline use. The
+bind is loopback-only: a non-loopback `--http` address is refused outright,
+never served. Error responses use fixed, status-keyed messages and never echo
+upstream exception text.
+
+#### Per-client keys (daily limit + usage)
+
+Following the `www222fff/muse2api` pattern, each local client (OpenCode,
+Claude Code, a script) can get its own key instead of sharing one secret:
+
+```sh
+muse-cli-bridge keys create opencode --daily-limit 200
+muse-cli-bridge keys list
+muse-cli-bridge keys usage
+muse-cli-bridge keys revoke <key_id>
+muse-cli-bridge keys delete <key_id>
+```
+
+The plaintext (`mbk-...`) is shown exactly once at creation. Only its
+SHA-256 hash plus a short display prefix are stored, in
+`~/.config/muse-cli-bridge/client-keys.json` (mode `0600`, override with
+`MUSE_BRIDGE_CLIENT_KEYS_FILE`); a malformed or loosely-permissioned store
+fails closed. Keys carry scopes (`models`, `chat`, `health`) and an optional
+per-day request limit (UTC day). Metered routes are the model/chat/message
+and proxy surfaces; `/health`, `/metrics` and `GET /v1/usage` never consume
+the budget, and auth/scope denials are not metered. Over the limit the
+surface returns `429` with `Retry-After` and `x-ratelimit-*` headers; a
+limited key also gets limit/remaining headers on admitted requests. Usage
+(requests/errors today and total, last used) is readable at `GET /v1/usage`
+(a client key sees only itself; the admin key sees all). With
+`MUSE2API_ADMIN_KEY` set, keys can also be managed over HTTP:
+`GET|POST /admin/keys`, `GET /admin/keys/usage`,
+`PATCH|DELETE /admin/keys/{id}` — admin-only, closed in open mode, and a
+client key can never administer keys. Flow audit records carry only the
+`key_id`, never key material. Client-key requests are scoped per key and
+never fall into the dedicated brain session.
+
+#### Native tool calling, connection pool, pre-warm
+
+Tool calls from HTTP clients no longer rely on the model printing a fenced
+block. Following the protocol shape of
+[Echiiiro453/muse-gateway](https://github.com/Echiiiro453/muse-gateway)
+(MIT), the bridge registers the client's tools as `device_commands`
+capabilities (`POST /client/register-capabilities`) on the conversation's
+own Noise connection, receives native `client.invoke` events, returns them
+as OpenAI `tool_calls` / Anthropic `tool_use` with the invoke id as the
+tool-call id, and answers the still-live daemon turn with
+`POST /client/invoke-result` when the client sends the tool result back.
+Parallel invokes are batched; foreign-session or unknown commands are
+rejected with an invoke-result error, never executed. If registration or
+the invoke stream fails before the send, the turn falls back to the fenced
+emulation and logs the reason. `MUSE_BRIDGE_NATIVE_TOOLS=0` forces the
+emulation.
+
+Each conversation owns one pooled Noise connection (registration and
+invokes are per-connection), so parallel conversations never share a
+toolset or bleed invokes; turns of the same conversation serialize. The
+pool keeps up to `MUSE_BRIDGE_MAX_CONNS` connections (default 6) and
+pre-warms `MUSE_BRIDGE_PREWARM_N` standby connections with materialized
+sessions (default 2, `0` disables) that new conversations adopt and the
+pool replenishes. Idle conversations are evicted LRU; a conversation with
+a pending invoke is never evicted. `MUSE_BRIDGE_POOL_WAIT_SECS` bounds how
+long a new conversation waits for a slot. Node ids persist per slot in
+`~/.config/muse-cli-bridge/gateway-nodes.json` so restarts reuse the same
+paired devices.
 
 ### MCP server
 

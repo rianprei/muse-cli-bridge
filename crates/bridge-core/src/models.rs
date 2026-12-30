@@ -168,6 +168,21 @@ pub struct ChatRequest {
     /// or uploaded by the bridge; engines may include them as prompt context.
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Stable client/conversation identity (OpenAI `user`, Anthropic
+    /// `metadata.user_id`, scoped by the HTTP layer with the client
+    /// key id). Feeds the conversation key that pins one conversation
+    /// to one pooled Noise connection/session.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Whether this request may fall into the dedicated brain session
+    /// (DeskDive). Client-key requests set this false so they can
+    /// never hijack the resident brain conversation.
+    #[serde(default = "default_true")]
+    pub dedicated_ok: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_stream() -> bool {
@@ -185,6 +200,8 @@ impl ChatRequest {
             workspace: None,
             session_id: None,
             attachments: Vec::new(),
+            user: None,
+            dedicated_ok: true,
         }
     }
 

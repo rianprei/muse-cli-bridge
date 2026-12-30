@@ -92,6 +92,17 @@ pub struct ChatRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Stable client/conversation identity, scoped by the HTTP layer
+    /// with the client key id (see bridge-core ChatRequest::user).
+    #[serde(default)]
+    pub user: Option<String>,
+    /// False for client-key requests: never the dedicated brain.
+    #[serde(default = "default_true")]
+    pub dedicated_ok: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_stream() -> bool {
@@ -109,6 +120,8 @@ impl Default for ChatRequest {
             workspace: None,
             session_id: None,
             attachments: Vec::new(),
+            user: None,
+            dedicated_ok: true,
         }
     }
 }

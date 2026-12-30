@@ -9,6 +9,14 @@
 //! Bridge-anything: the admin key is stored only as a SHA-256 hash,
 //! scoped per route class (`models` / `chat` / `health`).
 //!
+//! Per-client keys (see `client_keys.rs`, muse2api pattern): each
+//! client key has its own scopes, an optional daily request limit
+//! (UTC day, enforced at admission) and persisted usage. Client keys
+//! never reach `/admin/*`; key management requires the admin key or
+//! the local `keys` CLI. The surface is loopback-only: `serve_http`
+//! refuses a non-loopback bind outright. Key material is never
+//! logged; flows/audit carry only the key id.
+//!
 //! mitmproxy-inspired proxy layer (see `proxy.rs` + `docs/proxy.md`):
 //! every request is a redacted flow (JSONL log + `GET /v1/proxy/flows`),
 //! `GET /health` / `GET /v1/health` expose metrics, brain concurrency
@@ -39,12 +47,13 @@ use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 use futures::stream;
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
 
+use crate::client_keys::{now_secs as key_now_secs, AdmitError, ClientKeyStore};
 use crate::gateway::{backoff, now_secs as flow_now_secs, Flow, GateError, ProxyConfig, ProxyCore};
 use crate::proxy::{
     classify_error, dedicated_session_status, now_unix_ms, FlowCtx, FlowMeta, FlowRecord,
@@ -94,6 +103,18 @@ pub struct ServerState {
     /// Opt-in media spend guard (attempt cap + anti-repeat), checked
     /// immediately before generation. Disabled unless configured.
     media_guard: MediaSpendGuard,
+    /// Per-client keys with daily limits + usage (hash-only store).
+    client_keys: Arc<ClientKeyStore>,
+}
+
+/// Who admitted a request. Carried in extensions; handlers use it to
+/// scope the conversation identity and to keep client keys out of the
+/// dedicated brain session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    Open,
+    Admin,
+    Client { key_id: String, name: String },
 }
 
 fn hash_key(key: &str) -> [u8; 32] {
@@ -130,6 +151,7 @@ impl ServerState {
             video_tasks: VideoTasks::new(),
             video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
             media_guard: MediaSpendGuard::default(),
+            client_keys: Arc::new(ClientKeyStore::in_memory()),
         }
     }
 
@@ -154,6 +176,7 @@ impl ServerState {
             video_tasks: VideoTasks::new(),
             video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
             media_guard: MediaSpendGuard::default(),
+            client_keys: Arc::new(ClientKeyStore::in_memory()),
         }
     }
 
@@ -172,6 +195,16 @@ impl ServerState {
         self
     }
 
+    /// Inject the per-client key store (tests, explicit wiring).
+    pub fn with_client_keys(mut self, store: Arc<ClientKeyStore>) -> Self {
+        self.client_keys = store;
+        self
+    }
+
+    pub fn client_keys(&self) -> Arc<ClientKeyStore> {
+        self.client_keys.clone()
+    }
+
     /// Override proxy options (tests, explicit wiring). Production
     /// `serve --http` gets them from the environment via `from_env`.
     pub fn with_proxy_options(mut self, options: ProxyOptions) -> Self {
@@ -186,27 +219,53 @@ impl ServerState {
         self
     }
 
-    /// Read `MUSE2API_ADMIN_KEY` once, at startup. Unset/empty = open.
-    /// The key is never logged or echoed.
+    /// Read `MUSE2API_ADMIN_KEY` once, at startup, and load the
+    /// per-client key store (`MUSE_BRIDGE_CLIENT_KEYS_FILE` or
+    /// `~/.config/muse-cli-bridge/client-keys.json`). Unset admin key
+    /// and no client keys = open loopback surface (legacy). A malformed
+    /// or loose-permission keys file fails closed: client keys are
+    /// unavailable and the surface requires the admin key (a fixed,
+    /// secret-free line is logged; the file is never echoed).
     pub fn from_env(engine: Arc<dyn ChatEngine>) -> Self {
-        Self::with_admin_key_scopes(
+        let state = Self::with_admin_key_scopes(
             engine,
             std::env::var(ADMIN_KEY_ENV).ok(),
             std::env::var(ADMIN_KEY_SCOPES_ENV).ok().as_deref(),
         )
         .with_proxy_options(ProxyOptions::from_env())
         .with_gateway(ProxyCore::from_env())
-        .with_media_spend_guard(MediaSpendGuardConfig::from_env())
+        .with_media_spend_guard(MediaSpendGuardConfig::from_env());
+        match ClientKeyStore::from_env() {
+            Ok(store) => state.with_client_keys(Arc::new(store)),
+            Err(reason) => {
+                eprintln!("bridge http client keys unavailable: {reason}");
+                // Fail closed: without a readable store, an unset
+                // admin key must not reopen the surface.
+                let mut state = state;
+                if state.admin_key_hash.is_none() {
+                    state.admin_key_hash = Some(hash_key(&uuid::Uuid::new_v4().to_string()));
+                }
+                state
+            }
+        }
     }
 
     pub fn auth_enabled(&self) -> bool {
-        self.admin_key_hash.is_some()
+        self.admin_key_hash.is_some() || !self.client_keys.is_empty()
     }
 }
 
-/// Bind `addr` and serve until the process stops. Callers pass
-/// [`default_addr`] for the loopback default; no other bind is implied.
+/// Bind `addr` and serve until the process stops. Loopback only:
+/// this surface carries the operator's Muse session and per-client
+/// keys, so a non-loopback bind is refused outright rather than
+/// warned about. Callers pass [`default_addr`] (`127.0.0.1:8765`).
 pub async fn serve_http(addr: SocketAddr, state: ServerState) -> std::io::Result<()> {
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "http surface is loopback-only",
+        ));
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let gateway = state.gateway.clone();
     axum::serve(listener, router(state))
@@ -237,6 +296,13 @@ pub fn router(state: ServerState) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/flows", get(flows))
         .route("/v1/flows/{id}/replay", post(synthetic_replay))
+        .route("/v1/usage", get(own_usage))
+        .route("/admin/keys", get(admin_list_keys).post(admin_create_key))
+        .route("/admin/keys/usage", get(admin_keys_usage))
+        .route(
+            "/admin/keys/{id}",
+            patch(admin_update_key).delete(admin_delete_key),
+        )
         .fallback(not_found)
         // Auth layer added last = outermost: unauthenticated requests
         // get the fixed 401 before the body cap is ever consulted.
@@ -268,29 +334,34 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Bearer and x-api-key are accepted independently: one bad header cannot
-/// veto the other.
-fn authorized(headers: &HeaderMap, admin_key_hash: &[u8; 32]) -> bool {
+/// Every presented credential (Bearer tokens and x-api-key values),
+/// independently: one bad header cannot veto another.
+fn presented_keys(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
     for value in headers.get_all(header::AUTHORIZATION) {
         if let Ok(value) = value.to_str() {
             let mut parts = value.splitn(2, char::is_whitespace);
             if let (Some(scheme), Some(token)) = (parts.next(), parts.next()) {
-                if scheme.eq_ignore_ascii_case("bearer")
-                    && ct_eq(&hash_key(token.trim()), admin_key_hash)
-                {
-                    return true;
+                if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+                    out.push(token.trim().to_string());
                 }
             }
         }
     }
     for value in headers.get_all("x-api-key") {
         if let Ok(value) = value.to_str() {
-            if ct_eq(&hash_key(value.trim()), admin_key_hash) {
-                return true;
+            if !value.trim().is_empty() {
+                out.push(value.trim().to_string());
             }
         }
     }
-    false
+    out
+}
+
+fn is_admin(headers: &HeaderMap, admin_key_hash: &[u8; 32]) -> bool {
+    presented_keys(headers)
+        .iter()
+        .any(|k| ct_eq(&hash_key(k), admin_key_hash))
 }
 
 fn unauthorized(path: &str) -> Response {
@@ -304,7 +375,7 @@ fn unauthorized(path: &str) -> Response {
 
 fn required_scope(path: &str) -> Option<&'static str> {
     match path {
-        "/v1/models" | "/v1/proxy/flows" | "/v1/flows" => Some("models"),
+        "/v1/models" | "/v1/proxy/flows" | "/v1/flows" | "/v1/usage" => Some("models"),
         // Media creation/reads are the `chat` class, so existing keys
         // with chat keep working; model lookup stays `models`.
         "/v1/chat/completions"
@@ -331,11 +402,55 @@ fn scope_satisfied(granted: &[String], required: &str) -> bool {
         || (required == "health" && granted.iter().any(|s| s == "models"))
 }
 
+fn forbidden_scope() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": {"message": "scope not granted", "type": "invalid_request_error"}})),
+    )
+        .into_response()
+}
+
+/// Daily-limit 429: OpenAI-shaped, with Retry-After to UTC midnight.
+/// Carries no key material, only the limit numbers.
+fn daily_limit_response(path: &str, limit: u64, retry_after_secs: u64) -> Response {
+    let message = "daily request limit reached for this api key";
+    let body = if path == "/v1/messages" {
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": message}})
+    } else {
+        json!({"error": {"message": message, "type": "rate_limit_error", "code": "daily_limit_reached"}})
+    };
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    let headers = response.headers_mut();
+    if let Ok(v) = header::HeaderValue::from_str(&retry_after_secs.to_string()) {
+        headers.insert(header::RETRY_AFTER, v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(&limit.to_string()) {
+        headers.insert("x-ratelimit-limit-requests", v);
+    }
+    headers.insert(
+        "x-ratelimit-remaining-requests",
+        header::HeaderValue::from_static("0"),
+    );
+    response
+}
+
+/// Paths that consume a client key's daily budget: every admitted
+/// client request except health probes and the usage read itself
+/// (checking your quota must not spend it). Admin/open traffic is
+/// never metered.
+fn consumes_daily_budget(path: &str) -> bool {
+    !matches!(
+        path,
+        "/health" | "/v1/health" | "/healthz" | "/metrics" | "/v1/usage"
+    )
+}
+
 /// Auth + flow middleware (mitmproxy flow lifecycle): assigns the flow
-/// id, enforces key/scopes, then wraps the response body so the flow is
-/// recorded exactly once when the body completes or the client drops
-/// it — streaming duration/tool-calls are therefore real, and the
-/// record holds metadata only (never body/prompt/key/cookie).
+/// id, enforces admin/client key + scopes + daily limit, then wraps
+/// the response body so the flow is recorded exactly once when the
+/// body completes or the client drops it — streaming
+/// duration/tool-calls are therefore real, and the record holds
+/// metadata only (never body/prompt/key/cookie; key id only).
 async fn auth_guard(
     State(state): State<ServerState>,
     mut request: Request,
@@ -370,25 +485,117 @@ async fn auth_guard(
         meta: meta.clone(),
     });
     state.proxy.flow_started();
-    let response = match &state.admin_key_hash {
-        None => next.run(request).await,
-        Some(hash) if authorized(request.headers(), hash) => match required_scope(&path) {
-            Some(scope) if !scope_satisfied(&state.admin_scopes, scope) => (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": {"message": "scope not granted", "type": "invalid_request_error"}})),
-            )
-                .into_response(),
-            _ => next.run(request).await,
-        },
-        Some(_) => unauthorized(&path),
+
+    // Resolve the principal. Admin wins over client when a presented
+    // key somehow matches both; a client key never reaches /admin/*.
+    let presented = presented_keys(request.headers());
+    let admin = state
+        .admin_key_hash
+        .as_ref()
+        .is_some_and(|hash| is_admin(request.headers(), hash));
+    let client = if admin {
+        None
+    } else {
+        presented.iter().find_map(|k| state.client_keys.verify(k))
+    };
+    let auth_configured = state.admin_key_hash.is_some() || !state.client_keys.is_empty();
+    let is_admin_route = path.starts_with("/admin/");
+
+    let mut principal = Principal::Open;
+    let mut rate_headers: Vec<(&'static str, String)> = Vec::new();
+    let response = if is_admin_route {
+        if admin {
+            principal = Principal::Admin;
+            request.extensions_mut().insert(principal.clone());
+            next.run(request).await
+        } else {
+            // Even in open mode /admin/* stays closed: key management
+            // needs the admin key or the local `keys` CLI.
+            unauthorized(&path)
+        }
+    } else if admin {
+        match required_scope(&path) {
+            Some(scope) if !scope_satisfied(&state.admin_scopes, scope) => forbidden_scope(),
+            _ => {
+                principal = Principal::Admin;
+                request.extensions_mut().insert(principal.clone());
+                next.run(request).await
+            }
+        }
+    } else if let Some((key_id, scopes)) = client {
+        match required_scope(&path) {
+            Some(scope) if !scope_satisfied(&scopes, scope) => forbidden_scope(),
+            _ if consumes_daily_budget(&path) => {
+                match state.client_keys.admit(&key_id, key_now_secs()) {
+                    Ok(admission) => {
+                        if let Some(limit) = admission.daily_limit {
+                            rate_headers.push(("x-ratelimit-limit-requests", limit.to_string()));
+                            rate_headers.push((
+                                "x-ratelimit-remaining-requests",
+                                limit.saturating_sub(admission.requests_today).to_string(),
+                            ));
+                        }
+                        principal = Principal::Client {
+                            key_id: admission.key_id,
+                            name: admission.name,
+                        };
+                        request.extensions_mut().insert(principal.clone());
+                        next.run(request).await
+                    }
+                    Err(AdmitError::DailyLimit {
+                        retry_after_secs,
+                        limit,
+                    }) => {
+                        principal = Principal::Client {
+                            key_id,
+                            name: String::new(),
+                        };
+                        daily_limit_response(&path, limit, retry_after_secs)
+                    }
+                    Err(AdmitError::StoreUnavailable) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": {"message": "key store unavailable", "type": "server_error"}})),
+                    )
+                        .into_response(),
+                }
+            }
+            _ => {
+                // Health/usage read: authenticated, not metered. The
+                // name is resolved for the principal extension only.
+                let name = state
+                    .client_keys
+                    .get_public(&key_id, key_now_secs())
+                    .and_then(|v| v["name"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                principal = Principal::Client { key_id, name };
+                request.extensions_mut().insert(principal.clone());
+                next.run(request).await
+            }
+        }
+    } else if auth_configured {
+        unauthorized(&path)
+    } else {
+        request.extensions_mut().insert(principal.clone());
+        next.run(request).await
     };
     let (mut parts, body) = response.into_parts();
     if let Ok(value) = header::HeaderValue::from_str(&request_id) {
         parts.headers.insert("x-request-id", value.clone());
         parts.headers.insert("x-flow-id", value);
     }
+    for (name, value) in rate_headers {
+        if let Ok(value) = header::HeaderValue::from_str(&value) {
+            parts.headers.insert(name, value);
+        }
+    }
+    let key_id = match &principal {
+        Principal::Client { key_id, .. } => Some(key_id.clone()),
+        _ => None,
+    };
     let guard = FlowGuard {
         proxy: state.proxy.clone(),
+        client_keys: state.client_keys.clone(),
+        key_id,
         flow_id: request_id,
         method,
         path,
@@ -420,6 +627,8 @@ async fn auth_guard(
 /// Records the flow once, on body completion or drop (disconnect).
 struct FlowGuard {
     proxy: Arc<ProxyState>,
+    client_keys: Arc<ClientKeyStore>,
+    key_id: Option<String>,
     flow_id: String,
     method: String,
     path: String,
@@ -443,14 +652,19 @@ impl FlowGuard {
         let error = classify_error(self.status).map(str::to_string);
         let duration_ms = self.started.elapsed().as_millis() as u64;
         eprintln!(
-            "bridge http request_id={} method={} path={} status={} duration_ms={} error={}",
+            "bridge http request_id={} method={} path={} status={} duration_ms={} error={} key_id={}",
             self.flow_id,
             self.method,
             self.path,
             self.status,
             duration_ms,
             error.as_deref().unwrap_or("-"),
+            self.key_id.as_deref().unwrap_or("-"),
         );
+        if let Some(key_id) = &self.key_id {
+            self.client_keys
+                .record_outcome(key_id, self.status, key_now_secs());
+        }
         self.proxy.record_flow(FlowRecord {
             ts_unix_ms: now_unix_ms(),
             flow_id: self.flow_id.clone(),
@@ -464,6 +678,7 @@ impl FlowGuard {
             tool_calls,
             stream: stream_flag,
             error,
+            key_id: self.key_id.clone(),
         });
     }
 }
@@ -511,6 +726,7 @@ pub fn build_chat_request(body: &Value) -> ChatRequest {
         tools: tools_of(body),
         engine: optional_string(body, "engine"),
         workspace: optional_string(body, "workspace"),
+        user: optional_string(body, "user"),
         ..ChatRequest::default()
     }
 }
@@ -546,6 +762,12 @@ pub fn build_anthropic_request(body: &Value) -> ChatRequest {
         tools: tools_of(body),
         engine: optional_string(body, "engine"),
         workspace: optional_string(body, "workspace"),
+        user: body
+            .get("metadata")
+            .and_then(|m| m.get("user_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         ..ChatRequest::default()
     }
 }
@@ -858,6 +1080,153 @@ fn note_flow(meta: &SharedFlowMeta, model: &str, stream: bool, request_bytes: us
         m.model = Some(model.to_string());
         m.stream = Some(stream);
         m.request_bytes = Some(request_bytes as u64);
+    }
+}
+
+/// Scope a chat request to its principal: the conversation identity
+/// (`user`) is prefixed with the client key id so two keys sending
+/// the same `user` never share a pooled session/connection, and
+/// client-key traffic can never fall into the dedicated brain
+/// session. Admin/open keep the legacy identity (brain included).
+fn scope_request_to_principal(req: &mut ChatRequest, principal: &Principal) {
+    match principal {
+        Principal::Client { key_id, .. } => {
+            req.user = Some(format!(
+                "key:{key_id}:{}",
+                req.user.as_deref().unwrap_or_default()
+            ));
+            req.dedicated_ok = false;
+        }
+        Principal::Admin => {
+            if let Some(user) = &req.user {
+                req.user = Some(format!("admin:{user}"));
+            }
+        }
+        Principal::Open => {}
+    }
+}
+
+// -- per-client keys: admin CRUD + usage (muse2api pattern) ------------------
+
+fn key_body(bytes: &Bytes) -> Result<Value, Response> {
+    parse_body(bytes)
+        .map_err(|msg| openai_error(StatusCode::BAD_REQUEST, msg, "invalid_request_error"))
+}
+
+fn daily_limit_of(body: &Value) -> Result<Option<Option<u64>>, Response> {
+    match body.get("daily_limit") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(Some(Some(n))),
+            None => Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "daily_limit must be a non-negative integer or null",
+                "invalid_request_error",
+            )),
+        },
+    }
+}
+
+fn scopes_of(body: &Value) -> Option<Vec<String>> {
+    body.get("scopes").and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    })
+}
+
+async fn admin_list_keys(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!({ "data": state.client_keys.list_public(key_now_secs()) }))
+}
+
+async fn admin_keys_usage(State(state): State<ServerState>) -> Json<Value> {
+    Json(state.client_keys.usage_public(key_now_secs()))
+}
+
+/// Create a client key. The plaintext is returned exactly once, in
+/// this response, and is never logged or persisted.
+async fn admin_create_key(State(state): State<ServerState>, bytes: Bytes) -> Response {
+    let body = match key_body(&bytes) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let daily_limit = match daily_limit_of(&body) {
+        Ok(v) => v.flatten(),
+        Err(r) => return r,
+    };
+    match state
+        .client_keys
+        .create(name, scopes_of(&body).unwrap_or_default(), daily_limit)
+    {
+        Ok((key, plaintext)) => (
+            StatusCode::CREATED,
+            Json(json!({ "key": key, "api_key": plaintext })),
+        )
+            .into_response(),
+        Err(msg) => openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),
+    }
+}
+
+async fn admin_update_key(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let body = match key_body(&bytes) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let daily_limit = match daily_limit_of(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match state.client_keys.update(
+        &id,
+        body.get("name").and_then(Value::as_str),
+        body.get("revoked").and_then(Value::as_bool),
+        daily_limit,
+        scopes_of(&body),
+    ) {
+        Ok(Some(key)) => Json(json!({ "key": key })).into_response(),
+        Ok(None) => openai_error(
+            StatusCode::NOT_FOUND,
+            "key not found",
+            "invalid_request_error",
+        ),
+        Err(msg) => openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),
+    }
+}
+
+async fn admin_delete_key(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match state.client_keys.delete(&id) {
+        Ok(true) => Json(json!({ "deleted": id })).into_response(),
+        Ok(false) => openai_error(
+            StatusCode::NOT_FOUND,
+            "key not found",
+            "invalid_request_error",
+        ),
+        Err(msg) => openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),
+    }
+}
+
+/// `GET /v1/usage`: a client key reads its own usage; the admin key
+/// reads every key's usage. Open mode has nothing to report.
+async fn own_usage(
+    State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    match principal {
+        Principal::Client { key_id, .. } => {
+            match state.client_keys.get_public(&key_id, key_now_secs()) {
+                Some(key) => Json(json!({ "key": key })).into_response(),
+                None => unauthorized("/v1/usage"),
+            }
+        }
+        Principal::Admin => Json(state.client_keys.usage_public(key_now_secs())).into_response(),
+        Principal::Open => Json(json!({ "data": [] })).into_response(),
     }
 }
 
@@ -1402,6 +1771,7 @@ fn openai_sse(
 async fn chat_completions(
     State(state): State<ServerState>,
     Extension(ctx): Extension<FlowCtx>,
+    Extension(principal): Extension<Principal>,
     bytes: Bytes,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + state.proxy.options().timeout;
@@ -1409,7 +1779,8 @@ async fn chat_completions(
         Ok(b) => b,
         Err(msg) => return openai_error(StatusCode::BAD_REQUEST, msg, "invalid_request_error"),
     };
-    let req = build_chat_request(&body);
+    let mut req = build_chat_request(&body);
+    scope_request_to_principal(&mut req, &principal);
     let model = req
         .model
         .clone()
@@ -1732,6 +2103,7 @@ fn anthropic_payload(model: &str, collected: Collected) -> Value {
 async fn messages(
     State(state): State<ServerState>,
     Extension(ctx): Extension<FlowCtx>,
+    Extension(principal): Extension<Principal>,
     _uri: Uri,
     bytes: Bytes,
 ) -> Response {
@@ -1740,7 +2112,8 @@ async fn messages(
         Ok(b) => b,
         Err(msg) => return anthropic_error(StatusCode::BAD_REQUEST, msg, "invalid_request_error"),
     };
-    let req = build_anthropic_request(&body);
+    let mut req = build_anthropic_request(&body);
+    scope_request_to_principal(&mut req, &principal);
     let model = req
         .model
         .clone()
@@ -4716,5 +5089,170 @@ mod tests {
         let inner = lock(&store.inner);
         assert_eq!(inner.entries.len(), MEDIA_MAX_ENTRIES);
         assert_eq!(inner.total_bytes, MEDIA_MAX_ENTRIES * asset.data.len());
+    }
+
+    fn temp_key_store(tag: &str) -> (std::path::PathBuf, Arc<crate::client_keys::ClientKeyStore>) {
+        let dir =
+            std::env::temp_dir().join(format!("bridge-http-keys-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            Arc::new(crate::client_keys::ClientKeyStore::load(dir.join("keys.json")).unwrap());
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn client_keys_auth_limit_usage_and_admin_gate() {
+        let (dir, store) = temp_key_store("main");
+        let state = ServerState::with_admin_key(
+            Arc::new(FakeEngine::text("ok")),
+            Some("admin-secret".to_string()),
+        )
+        .with_client_keys(store.clone());
+        // Admin creates a key; plaintext returned exactly once.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/admin/keys")
+            .header("authorization", ["Bearer ", "admin", "-secret"].concat())
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"opencode","daily_limit":1}"#))
+            .unwrap();
+        let (status, _, text) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let created: Value = serde_json::from_str(&text).unwrap();
+        let plain = created["api_key"].as_str().unwrap().to_string();
+        let key_id = created["key"]["id"].as_str().unwrap().to_string();
+        assert!(plain.starts_with("mbk-"));
+        // Listing never echoes plaintext or hash.
+        let req = HttpRequest::builder()
+            .uri("/admin/keys")
+            .header("authorization", ["Bearer ", "admin", "-secret"].concat())
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, text) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!text.contains(&plain), "{text}");
+        assert!(!text.contains("hash"), "{text}");
+        // Client key cannot administer keys.
+        let req = HttpRequest::builder()
+            .uri("/admin/keys")
+            .header("authorization", format!("Bearer {plain}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // First billed request passes with rate headers; second hits
+        // the daily limit with Retry-After.
+        let chat = |key: &str| {
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap()
+        };
+        let (status, headers, _) = send(router(state.clone()), chat(&plain)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-ratelimit-limit-requests"], "1");
+        assert_eq!(headers["x-ratelimit-remaining-requests"], "0");
+        let (status, headers, text) = send(router(state.clone()), chat(&plain)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+        assert!(text.contains("daily_limit_reached"));
+        assert!(headers.contains_key(header::RETRY_AFTER));
+        // Usage reads do not consume the budget and show only self.
+        let req = HttpRequest::builder()
+            .uri("/v1/usage")
+            .header("authorization", format!("Bearer {plain}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, text) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let usage: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(usage["key"]["id"], key_id);
+        assert_eq!(usage["key"]["usage"]["requests_today"], 1);
+        assert_eq!(usage["key"]["usage"]["remaining_today"], 0);
+        // Revoke via admin: next request is a fixed 401.
+        let req = HttpRequest::builder()
+            .method("PATCH")
+            .uri(format!("/admin/keys/{key_id}"))
+            .header("authorization", ["Bearer ", "admin", "-secret"].concat())
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"revoked":true}"#))
+            .unwrap();
+        let (status, _, _) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(router(state), chat(&plain)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn client_key_scopes_and_open_mode_admin_closed() {
+        // Open mode: admin surface stays closed without an admin key.
+        let req = HttpRequest::builder()
+            .uri("/admin/keys")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(app(FakeEngine::text("x")), req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Scoped key: models allowed, chat denied, denial unmetered.
+        let (dir, store) = temp_key_store("scope");
+        let (_, plain) = store
+            .create("models-only", vec!["models".to_string()], Some(10))
+            .unwrap();
+        let state =
+            ServerState::new(Arc::new(FakeEngine::text("ok"))).with_client_keys(store.clone());
+        assert!(state.auth_enabled());
+        let req = HttpRequest::builder()
+            .uri("/v1/models")
+            .header("x-api-key", &plain)
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(router(state.clone()), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("x-api-key", &plain)
+            .body(Body::from(r#"{"stream":false,"messages":[]}"#))
+            .unwrap();
+        let (status, _, _) = send(router(state), req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            store.usage_public(key_now_secs())["data"][0]["usage"]["requests_today"],
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serve_http_refuses_non_loopback_bind() {
+        let state = ServerState::new(Arc::new(FakeEngine::text("x")));
+        let addr: SocketAddr = "0.0.0.0:8765".parse().unwrap();
+        let err = serve_http(addr, state).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn principal_scoping_isolates_client_keys() {
+        let mut req = ChatRequest {
+            user: Some("alice".to_string()),
+            ..ChatRequest::default()
+        };
+        scope_request_to_principal(
+            &mut req,
+            &Principal::Client {
+                key_id: "key_abc".to_string(),
+                name: "n".to_string(),
+            },
+        );
+        assert_eq!(req.user.as_deref(), Some("key:key_abc:alice"));
+        assert!(!req.dedicated_ok);
+        let mut req = ChatRequest::default();
+        scope_request_to_principal(&mut req, &Principal::Admin);
+        assert!(req.dedicated_ok);
     }
 }

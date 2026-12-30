@@ -72,6 +72,8 @@ impl ChatEngine for RouterEngine {
             workspace: req.workspace,
             session_id: req.session_id,
             attachments: req.attachments,
+            user: req.user,
+            dedicated_ok: req.dedicated_ok,
         };
         let stream = self.router.chat(core_req).map(|item| match item {
             Ok(chunk) => Ok(Chunk {
@@ -250,6 +252,28 @@ impl PersonalAgent for NoisePersonalAgent {
     async fn generate_video(&self, prompt: &str) -> Result<serde_json::Value, EngineError> {
         self.generate(MediaKind::Video, prompt).await
     }
+}
+
+/// Serve the loopback HTTP surface, pre-warming standby
+/// conversation connections in the background on the same runtime
+/// (reader tasks must outlive startup). Prewarm failures never
+/// block serving; the pool also replenishes after each adoption.
+pub async fn serve_http(addr: std::net::SocketAddr) -> std::io::Result<()> {
+    let router = router();
+    if let Some(noise) = router.noise_engine() {
+        tokio::spawn(async move {
+            let warmed = noise.prewarm().await;
+            if warmed > 0 {
+                eprintln!("bridge pool prewarmed standby={warmed}");
+            }
+        });
+    }
+    let engine: Arc<dyn ChatEngine> = Arc::new(RouterEngine { router });
+    let state = bridge_server::ServerState::from_env(engine).with_media(media_engine());
+    // Sliding hatch_sess renewal: auth/check-only, ~6h, zero tokens
+    // (MUSE_BRIDGE_COOKIE_REFRESH_HOURS=0 disables).
+    let _keepalive = bridge_protocol::spawn_cookie_keepalive();
+    bridge_server::serve_http(addr, state).await
 }
 
 pub fn tool_backend() -> Arc<MuseBackend> {
