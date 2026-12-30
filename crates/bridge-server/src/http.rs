@@ -5616,7 +5616,10 @@ mod tests {
     #[async_trait::async_trait]
     impl ChatEngine for ScriptedEngine {
         async fn stream(&self, req: ChatRequest) -> Result<ChunkStream, EngineError> {
-            assert!(req.session_id.is_none(), "panel must not invent session ids");
+            assert!(
+                req.session_id.is_none(),
+                "panel must not invent session ids"
+            );
             assert!(
                 req.user.as_deref().is_some_and(|u| u.starts_with("panel-")),
                 "panel identity rides in user"

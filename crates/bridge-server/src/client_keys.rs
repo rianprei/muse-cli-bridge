@@ -180,6 +180,43 @@ pub struct Admission {
 pub struct ClientKeyStore {
     path: Option<PathBuf>,
     keys: Mutex<Vec<ClientKey>>,
+    /// (mtime, len) of the store file as last seen by this process.
+    /// The CLI (`keys create`) and the HTTP server are separate
+    /// processes over one file: refresh-on-change makes CLI-created
+    /// keys work without a server restart (and CLI revocations bite
+    /// immediately).
+    stamp: Mutex<Option<(SystemTime, u64)>>,
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn read_keys_file(path: &Path) -> Result<Vec<ClientKey>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| "client keys file unreadable".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("client keys file is not a regular file".into());
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("client keys file must be mode 0600".into());
+        }
+    }
+    let text =
+        std::fs::read_to_string(path).map_err(|_| "client keys file unreadable".to_string())?;
+    if text.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        serde_json::from_str::<Vec<ClientKey>>(&text)
+            .map_err(|_| "client keys file is malformed".to_string())
+    }
 }
 
 impl ClientKeyStore {
@@ -187,6 +224,7 @@ impl ClientKeyStore {
         Self {
             path: None,
             keys: Mutex::new(Vec::new()),
+            stamp: Mutex::new(None),
         }
     }
 
@@ -195,34 +233,38 @@ impl ClientKeyStore {
     /// keys would either lock clients out or, worse, reopen the
     /// surface. Callers decide how to fail.
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let keys = if path.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let meta = std::fs::symlink_metadata(&path)
-                    .map_err(|_| "client keys file unreadable".to_string())?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err("client keys file is not a regular file".into());
-                }
-                if meta.permissions().mode() & 0o077 != 0 {
-                    return Err("client keys file must be mode 0600".into());
-                }
-            }
-            let text = std::fs::read_to_string(&path)
-                .map_err(|_| "client keys file unreadable".to_string())?;
-            if text.trim().is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str::<Vec<ClientKey>>(&text)
-                    .map_err(|_| "client keys file is malformed".to_string())?
-            }
-        } else {
-            Vec::new()
-        };
+        let keys = read_keys_file(&path)?;
+        let stamp = file_stamp(&path);
         Ok(Self {
             path: Some(path),
             keys: Mutex::new(keys),
+            stamp: Mutex::new(stamp),
         })
+    }
+
+    /// Reload from disk when another process (the `keys` CLI)
+    /// rewrote the store file. A malformed rewrite fails closed:
+    /// keys clear rather than a revoked key staying valid.
+    fn refresh(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let current = file_stamp(path);
+        {
+            let Ok(stamp) = self.stamp.lock() else {
+                return;
+            };
+            if *stamp == current {
+                return;
+            }
+        }
+        let loaded = read_keys_file(path).unwrap_or_default();
+        if let Ok(mut keys) = self.keys.lock() {
+            *keys = loaded;
+        }
+        if let Ok(mut stamp) = self.stamp.lock() {
+            *stamp = current;
+        }
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -230,10 +272,12 @@ impl ClientKeyStore {
     }
 
     pub fn is_empty(&self) -> bool {
+        self.refresh();
         self.keys.lock().map(|k| k.is_empty()).unwrap_or(true)
     }
 
     pub fn len(&self) -> usize {
+        self.refresh();
         self.keys.lock().map(|k| k.len()).unwrap_or(0)
     }
 
@@ -241,7 +285,11 @@ impl ClientKeyStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        write_private(path, keys)
+        write_private(path, keys)?;
+        if let Ok(mut stamp) = self.stamp.lock() {
+            *stamp = file_stamp(path);
+        }
+        Ok(())
     }
 
     /// Create a key. Returns the public view plus the plaintext,
@@ -252,6 +300,7 @@ impl ClientKeyStore {
         scopes: Vec<String>,
         daily_limit: Option<u64>,
     ) -> Result<(Value, String), String> {
+        self.refresh();
         let name = sanitize_name(name)?;
         let scopes = sanitize_scopes(scopes);
         let plaintext = generate_plaintext();
@@ -291,6 +340,7 @@ impl ClientKeyStore {
         if presented.is_empty() {
             return None;
         }
+        self.refresh();
         let digest = hash_hex(presented);
         let keys = self.keys.lock().ok()?;
         let mut found: Option<(String, Vec<String>)> = None;
@@ -305,6 +355,7 @@ impl ClientKeyStore {
 
     /// Consume one request from `key_id`'s daily budget.
     pub fn admit(&self, key_id: &str, now: u64) -> Result<Admission, AdmitError> {
+        self.refresh();
         let mut keys = self.keys.lock().map_err(|_| AdmitError::StoreUnavailable)?;
         let Some(key) = keys.iter_mut().find(|k| k.id == key_id && !k.revoked) else {
             return Err(AdmitError::StoreUnavailable);
@@ -346,6 +397,7 @@ impl ClientKeyStore {
         if status < 400 {
             return;
         }
+        self.refresh();
         if let Ok(mut keys) = self.keys.lock() {
             if let Some(key) = keys.iter_mut().find(|k| k.id == key_id) {
                 key.roll_day(now);
@@ -357,6 +409,7 @@ impl ClientKeyStore {
     }
 
     pub fn list_public(&self, now: u64) -> Vec<Value> {
+        self.refresh();
         self.keys
             .lock()
             .map(|keys| keys.iter().map(|k| k.public(now)).collect())
@@ -364,6 +417,7 @@ impl ClientKeyStore {
     }
 
     pub fn usage_public(&self, now: u64) -> Value {
+        self.refresh();
         let data: Vec<Value> = self
             .keys
             .lock()
@@ -386,6 +440,7 @@ impl ClientKeyStore {
     }
 
     pub fn get_public(&self, key_id: &str, now: u64) -> Option<Value> {
+        self.refresh();
         self.keys
             .lock()
             .ok()?
@@ -404,6 +459,7 @@ impl ClientKeyStore {
         daily_limit: Option<Option<u64>>,
         scopes: Option<Vec<String>>,
     ) -> Result<Option<Value>, String> {
+        self.refresh();
         let mut keys = self.keys.lock().map_err(|_| "key store poisoned")?;
         let Some(key) = keys.iter_mut().find(|k| k.id == key_id) else {
             return Ok(None);
@@ -426,6 +482,7 @@ impl ClientKeyStore {
     }
 
     pub fn delete(&self, key_id: &str) -> Result<bool, String> {
+        self.refresh();
         let mut keys = self.keys.lock().map_err(|_| "key store poisoned")?;
         let before = keys.len();
         keys.retain(|k| k.id != key_id);
@@ -630,5 +687,21 @@ mod tests {
             vec!["chat".to_string()]
         );
         assert_eq!(sanitize_scopes(vec![]).len(), 3);
+    }
+    #[test]
+    fn external_cli_changes_are_seen_without_restart() {
+        let (path, server) = temp_store();
+        assert!(server.is_empty());
+        // A second store over the same file = the `keys` CLI process.
+        let cli = ClientKeyStore::load(path.clone()).unwrap();
+        let (public, plaintext) = cli
+            .create("opencode", vec!["models".into()], Some(5))
+            .unwrap();
+        let id = public["id"].as_str().unwrap().to_string();
+        assert_eq!(server.verify(&plaintext).map(|(k, _)| k), Some(id.clone()));
+        // Revocation from the CLI bites immediately too.
+        cli.update(&id, None, Some(true), None, None).unwrap();
+        assert!(server.verify(&plaintext).is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
