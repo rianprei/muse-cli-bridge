@@ -274,3 +274,128 @@ impl ChatEngine for FakeEngine {
         Ok(Box::pin(stream::iter(items)))
     }
 }
+
+// -- media (OpenAI images/videos surface) -----------------------------------
+
+/// What a media request asks the engine to produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+/// One reference image handed to the engine, inline (never a remote URL:
+/// the HTTP layer rejects those instead of fetching them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaReference {
+    pub mime_type: String,
+    pub data_base64: String,
+    pub filename: String,
+}
+
+/// Engine-agnostic media request. `size` is already validated and
+/// normalized to `WIDTHxHEIGHT` by the HTTP layer (`auto`/absent = None);
+/// `seconds` is 1..=30 for video; `output_format` is png/jpeg/webp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRequest {
+    pub kind: MediaKind,
+    pub prompt: String,
+    pub size: Option<String>,
+    pub seconds: Option<u32>,
+    pub output_format: Option<String>,
+    pub references: Vec<MediaReference>,
+}
+
+/// One generated media item, bytes inline. The HTTP layer stores these in
+/// its bounded in-memory store; nothing is written to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaAsset {
+    pub kind: MediaKind,
+    pub mime_type: String,
+    pub filename: String,
+    pub data: Vec<u8>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaResult {
+    pub assets: Vec<MediaAsset>,
+    pub text: String,
+}
+
+/// Media engine trait: the binary crate injects the real implementation
+/// (its own ephemeral session, outside the brain gate); tests inject
+/// [`FakeMediaEngine`]. Errors carry only a status, like [`ChatEngine`].
+#[async_trait]
+pub trait MediaEngine: Send + Sync {
+    async fn generate_media(&self, req: MediaRequest) -> Result<MediaResult, EngineError>;
+}
+
+/// Deterministic fake media engine: one configurable asset (a tiny PNG by
+/// default) or a fixed error status. The returned asset's `kind` always
+/// matches the request kind; mime/filename/data are as configured, so
+/// video tests configure an mp4 asset explicitly.
+#[derive(Debug, Clone)]
+pub struct FakeMediaEngine {
+    pub asset: MediaAsset,
+    pub error_status: Option<u16>,
+    pub text: String,
+}
+
+impl Default for FakeMediaEngine {
+    fn default() -> Self {
+        Self {
+            asset: MediaAsset {
+                kind: MediaKind::Image,
+                mime_type: "image/png".to_string(),
+                filename: "image.png".to_string(),
+                // PNG signature + IHDR-ish filler; tests assert on these
+                // exact bytes round-tripping, not on image validity.
+                data: vec![
+                    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I',
+                    b'H', b'D', b'R',
+                ],
+                width: Some(1),
+                height: Some(1),
+                duration_ms: None,
+            },
+            error_status: None,
+            text: String::new(),
+        }
+    }
+}
+
+impl FakeMediaEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_asset(asset: MediaAsset) -> Self {
+        Self {
+            asset,
+            ..Self::default()
+        }
+    }
+    pub fn failing(status_code: u16) -> Self {
+        Self {
+            error_status: Some(status_code),
+            ..Self::default()
+        }
+    }
+}
+
+#[async_trait]
+impl MediaEngine for FakeMediaEngine {
+    async fn generate_media(&self, req: MediaRequest) -> Result<MediaResult, EngineError> {
+        if let Some(status) = self.error_status {
+            return Err(EngineError::with_status(status));
+        }
+        let mut asset = self.asset.clone();
+        asset.kind = req.kind;
+        Ok(MediaResult {
+            assets: vec![asset],
+            text: self.text.clone(),
+        })
+    }
+}

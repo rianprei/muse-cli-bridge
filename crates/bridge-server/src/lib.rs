@@ -35,8 +35,9 @@ pub use tools::{
     ToolError, ToolRegistry, ToolSpec, HOOK_PHASES,
 };
 pub use types::{
-    ChatEngine, ChatRequest, Chunk, ChunkKind, ChunkStream, EngineError, FakeEngine, Health,
-    HealthStatus,
+    ChatEngine, ChatRequest, Chunk, ChunkKind, ChunkStream, EngineError, FakeEngine,
+    FakeMediaEngine, Health, HealthStatus, MediaAsset, MediaEngine, MediaKind, MediaReference,
+    MediaRequest, MediaResult,
 };
 pub use workflow::{
     default_event_log_path, EventLog, LocalWorkflow, WorkflowEngine, WorkflowError,

@@ -1,6 +1,9 @@
 //! HTTP surface (parity: `server.py` + `adapters/openai.py` +
-//! `adapters/anthropic.py`): `GET /v1/models`,
-//! `POST /v1/chat/completions`, `POST /v1/messages`, loopback default
+//! `adapters/anthropic.py`): `GET /v1/models` (+ `/{id}`),
+//! `POST /v1/chat/completions`, `POST /v1/messages`, OpenAI media
+//! (`POST /v1/images/generations|edits`, `POST|GET|DELETE /v1/videos`,
+//! `GET /v1/media/{id}`; injected `MediaEngine`, in-memory store only,
+//! outside the brain gate), loopback default
 //! `127.0.0.1:8765`, optional `MUSE2API_ADMIN_KEY` auth on every route,
 //! fixed secret-free error bodies, SSE streaming and buffered replies.
 //! Bridge-anything: the admin key is stored only as a SHA-256 hash,
@@ -25,10 +28,10 @@
 //! gate and the bulkhead; the effective total bound is the earlier of
 //! the proxy deadline and the gateway total timeout.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
@@ -47,7 +50,10 @@ use crate::proxy::{
     classify_error, dedicated_session_status, now_unix_ms, FlowCtx, FlowMeta, FlowRecord,
     ProxyOptions, ProxyState, SharedFlowMeta,
 };
-use crate::types::{ChatEngine, ChatRequest, ChunkKind, ChunkStream, EngineError};
+use crate::types::{
+    ChatEngine, ChatRequest, ChunkKind, ChunkStream, EngineError, MediaAsset, MediaEngine,
+    MediaKind, MediaReference, MediaRequest,
+};
 
 pub const DEFAULT_MODEL: &str = "muse";
 /// Single source of truth for `serve --http`'s loopback-only default bind.
@@ -73,6 +79,17 @@ pub struct ServerState {
     /// Gateway resilience core: bulkhead, breaker, retry budget,
     /// turn flows. Distinct from `proxy` (HTTP flow log + brain gate).
     gateway: Arc<ProxyCore>,
+    /// Optional media engine (images/videos). `None` = media creation
+    /// routes answer 503 `media_unavailable`; reads still serve the
+    /// (empty) in-memory stores below.
+    media: Option<Arc<dyn MediaEngine>>,
+    /// Bounded in-memory asset store backing `/v1/media/{id}` and video
+    /// content. Nothing media-related is written to disk.
+    media_store: MediaStore,
+    video_tasks: VideoTasks,
+    /// Caps simultaneous video generations at 2; excess tasks stay
+    /// `queued` inside their spawn. Media never takes the brain gate.
+    video_slots: Arc<tokio::sync::Semaphore>,
 }
 
 fn hash_key(key: &str) -> [u8; 32] {
@@ -104,6 +121,10 @@ impl ServerState {
             admin_scopes: parse_scopes(None),
             proxy: Arc::new(ProxyState::new(ProxyOptions::default())),
             gateway: Arc::new(ProxyCore::new(ProxyConfig::default())),
+            media: None,
+            media_store: MediaStore::new(),
+            video_tasks: VideoTasks::new(),
+            video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
         }
     }
 
@@ -123,7 +144,18 @@ impl ServerState {
             admin_scopes: parse_scopes(scopes),
             proxy: Arc::new(ProxyState::new(ProxyOptions::default())),
             gateway: Arc::new(ProxyCore::new(ProxyConfig::default())),
+            media: None,
+            media_store: MediaStore::new(),
+            video_tasks: VideoTasks::new(),
+            video_slots: Arc::new(tokio::sync::Semaphore::new(VIDEO_MAX_CONCURRENT)),
         }
+    }
+
+    /// Inject the media engine (images/videos). Without it the media
+    /// creation routes answer 503 `media_unavailable`.
+    pub fn with_media(mut self, media: Arc<dyn MediaEngine>) -> Self {
+        self.media = Some(media);
+        self
     }
 
     /// Override proxy options (tests, explicit wiring). Production
@@ -173,6 +205,13 @@ pub async fn serve_http(addr: SocketAddr, state: ServerState) -> std::io::Result
 pub fn router(state: ServerState) -> Router {
     Router::new()
         .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model_by_id))
+        .route("/v1/images/generations", post(images_generations))
+        .route("/v1/images/edits", post(images_edits))
+        .route("/v1/media/{id}", get(media_get))
+        .route("/v1/videos", post(videos_create).get(videos_list))
+        .route("/v1/videos/{id}", get(videos_get).delete(videos_delete))
+        .route("/v1/videos/{id}/content", get(videos_content))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/health", get(health))
@@ -251,10 +290,18 @@ fn unauthorized(path: &str) -> Response {
 fn required_scope(path: &str) -> Option<&'static str> {
     match path {
         "/v1/models" | "/v1/proxy/flows" | "/v1/flows" => Some("models"),
-        "/v1/chat/completions" | "/v1/messages" => Some("chat"),
+        // Media creation/reads are the `chat` class, so existing keys
+        // with chat keep working; model lookup stays `models`.
+        "/v1/chat/completions"
+        | "/v1/messages"
+        | "/v1/images/generations"
+        | "/v1/images/edits"
+        | "/v1/videos" => Some("chat"),
         // healthz/metrics join the health class: a `models` key (the
         // existing DeskDive brain key) satisfies it via scope_satisfied.
         "/health" | "/v1/health" | "/healthz" | "/metrics" => Some("health"),
+        _ if path.starts_with("/v1/models/") => Some("models"),
+        _ if path.starts_with("/v1/videos/") || path.starts_with("/v1/media/") => Some("chat"),
         _ if path.starts_with("/v1/proxy/replay/") => Some("chat"),
         _ if path.starts_with("/v1/flows/") && path.ends_with("/replay") => Some("chat"),
         _ => None,
@@ -563,12 +610,25 @@ fn sse_response(frames: impl futures::Stream<Item = String> + Send + 'static) ->
         .expect("static SSE headers are valid")
 }
 
+/// Alias id listed beside [`DEFAULT_MODEL`] (the underlying model name
+/// clients probe for); both ids route to the same engine.
+const MODEL_ALIAS: &str = "muse-spark-1.3";
+
+fn model_object(id: &str) -> Value {
+    json!({"id": id, "object": "model", "created": now_secs(), "owned_by": "muse-cli-bridge"})
+}
+
 async fn models() -> Json<Value> {
-    let created = now_secs();
     Json(json!({
         "object": "list",
-        "data": [{"id": DEFAULT_MODEL, "object": "model", "created": created, "owned_by": "muse-cli-bridge"}],
+        "data": [model_object(DEFAULT_MODEL), model_object(MODEL_ALIAS)],
     }))
+}
+
+/// Parity with the reference gateway: any id gets a model object (the
+/// chat routes likewise accept any model name); no 404 probing oracle.
+async fn model_by_id(Path(id): Path<String>) -> Json<Value> {
+    Json(model_object(&id))
 }
 
 // -- proxy: health, flows, replay, brain gate --------------------------------
@@ -1707,10 +1767,1451 @@ async fn messages(
     Json(anthropic_payload(&model, collected)).into_response()
 }
 
+// -- media: OpenAI images/videos ---------------------------------------------
+//
+// Behavior parity with the muse-app gateway media routes, reimplemented:
+// generation runs on the injected `MediaEngine` (its own ephemeral
+// session), deliberately NOT behind the brain gate / gateway bulkhead
+// that serialize the chat brain. Video concurrency is capped separately
+// (2) inside the spawn; excess tasks stay `queued`. Assets live only in
+// the bounded in-memory store below (TTL 1h, 128 entries, 256MB total,
+// oldest evicted first); nothing is written to disk.
+
+const MEDIA_TTL_SECS: u64 = 60 * 60;
+const MEDIA_MAX_ENTRIES: usize = 128;
+const MEDIA_MAX_BYTES: usize = 256 * 1024 * 1024;
+const MEDIA_PROMPT_MAX_CHARS: usize = 8_000;
+const MEDIA_MAX_REFERENCES: usize = 8;
+const MEDIA_MAX_SIDE: u64 = 8192;
+const MEDIA_MAX_PIXELS: u64 = 64_000_000;
+const VIDEO_MAX_CONCURRENT: usize = 2;
+
+/// Lock recovering from poisoning: a panicked holder must not wedge the
+/// media stores for the life of the process.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone)]
+struct StoredMedia {
+    mime_type: String,
+    filename: String,
+    data: Vec<u8>,
+    created_seq: u64,
+    expires_at: u64,
+}
+
+#[derive(Default)]
+struct MediaStoreInner {
+    entries: HashMap<String, StoredMedia>,
+    total_bytes: usize,
+    next_seq: u64,
+}
+
+#[derive(Clone, Default)]
+struct MediaStore {
+    inner: Arc<Mutex<MediaStoreInner>>,
+}
+
+impl MediaStore {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn put(&self, asset: &MediaAsset) -> String {
+        let id = format!("media_{}", uuid::Uuid::new_v4().simple());
+        let now = now_secs();
+        let mut inner = lock(&self.inner);
+        prune_media(&mut inner, now);
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        inner.total_bytes += asset.data.len();
+        inner.entries.insert(
+            id.clone(),
+            StoredMedia {
+                mime_type: normalize_mime(&asset.mime_type),
+                filename: sanitize_filename(
+                    Some(&asset.filename),
+                    &asset.mime_type,
+                    match asset.kind {
+                        MediaKind::Video => "video",
+                        MediaKind::Image => "image",
+                    },
+                    1,
+                ),
+                data: asset.data.clone(),
+                created_seq: seq,
+                expires_at: now + MEDIA_TTL_SECS,
+            },
+        );
+        // Evict oldest until both bounds hold. A single asset larger
+        // than the byte cap evicts everything including itself (the
+        // reference store behaves the same); callers then 404/410.
+        while inner.entries.len() > MEDIA_MAX_ENTRIES || inner.total_bytes > MEDIA_MAX_BYTES {
+            let oldest = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_seq)
+                .map(|(id, entry)| (id.clone(), entry.data.len()));
+            match oldest {
+                Some((old_id, len)) => {
+                    inner.entries.remove(&old_id);
+                    inner.total_bytes = inner.total_bytes.saturating_sub(len);
+                }
+                None => break,
+            }
+        }
+        id
+    }
+
+    fn get(&self, id: &str) -> Option<StoredMedia> {
+        let mut inner = lock(&self.inner);
+        prune_media(&mut inner, now_secs());
+        inner.entries.get(id).cloned()
+    }
+
+    fn remove(&self, id: &str) {
+        let mut inner = lock(&self.inner);
+        if let Some(entry) = inner.entries.remove(id) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(entry.data.len());
+        }
+    }
+}
+
+fn prune_media(inner: &mut MediaStoreInner, now: u64) {
+    let expired: Vec<String> = inner
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.expires_at <= now)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired {
+        if let Some(entry) = inner.entries.remove(&id) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(entry.data.len());
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoStatus {
+    Queued,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+impl VideoStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            VideoStatus::Queued => "queued",
+            VideoStatus::InProgress => "in_progress",
+            VideoStatus::Completed => "completed",
+            VideoStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct VideoTask {
+    id: String,
+    model: String,
+    status: VideoStatus,
+    progress: u64,
+    created_at: u64,
+    completed_at: Option<u64>,
+    expires_at: u64,
+    seconds: Option<u32>,
+    size: Option<String>,
+    actual_seconds: Option<u32>,
+    actual_size: Option<String>,
+    media_id: Option<String>,
+    /// (message, code); fixed secret-free text only.
+    error: Option<(String, String)>,
+}
+
+#[derive(Clone, Default)]
+struct VideoTasks {
+    inner: Arc<Mutex<HashMap<String, VideoTask>>>,
+}
+
+impl VideoTasks {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn create(&self, task: VideoTask) {
+        let mut inner = lock(&self.inner);
+        prune_videos(&mut inner, now_secs());
+        inner.insert(task.id.clone(), task);
+        while inner.len() > MEDIA_MAX_ENTRIES {
+            let oldest = inner
+                .values()
+                .min_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|task| task.id.clone());
+            match oldest {
+                Some(old_id) => {
+                    inner.remove(&old_id);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<VideoTask> {
+        let mut inner = lock(&self.inner);
+        prune_videos(&mut inner, now_secs());
+        inner.get(id).cloned()
+    }
+
+    /// Apply `f` if the task still exists (not deleted/expired);
+    /// returns whether it did, so a finishing spawn can discard its
+    /// result instead of resurrecting a deleted task.
+    fn update(&self, id: &str, f: impl FnOnce(&mut VideoTask)) -> bool {
+        let mut inner = lock(&self.inner);
+        prune_videos(&mut inner, now_secs());
+        match inner.get_mut(id) {
+            Some(task) => {
+                f(task);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn remove(&self, id: &str) -> Option<VideoTask> {
+        let mut inner = lock(&self.inner);
+        prune_videos(&mut inner, now_secs());
+        inner.remove(id)
+    }
+
+    fn list(&self) -> Vec<VideoTask> {
+        let mut inner = lock(&self.inner);
+        prune_videos(&mut inner, now_secs());
+        let mut tasks: Vec<VideoTask> = inner.values().cloned().collect();
+        tasks.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        tasks
+    }
+}
+
+fn prune_videos(inner: &mut HashMap<String, VideoTask>, now: u64) {
+    inner.retain(|_, task| task.expires_at > now);
+}
+
+// -- media validation ---------------------------------------------------------
+
+#[derive(Debug)]
+struct MediaError {
+    status: StatusCode,
+    message: String,
+    code: &'static str,
+}
+
+impl MediaError {
+    fn invalid(message: impl Into<String>, code: &'static str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+            code,
+        }
+    }
+    fn unsupported(message: impl Into<String>) -> Self {
+        Self::invalid(message, "unsupported_parameter")
+    }
+    fn response(self) -> Response {
+        openai_error_code(
+            self.status,
+            &self.message,
+            "invalid_request_error",
+            self.code,
+        )
+    }
+}
+
+type Parsed<T> = Result<T, MediaError>;
+
+fn value_is_empty(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(|s| s.is_empty())
+}
+
+fn media_prompt(value: Option<&Value>) -> Parsed<String> {
+    let prompt = value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MediaError::invalid("prompt is required.", "invalid_request"))?;
+    if prompt.chars().count() > MEDIA_PROMPT_MAX_CHARS {
+        return Err(MediaError::invalid(
+            format!("prompt is longer than {MEDIA_PROMPT_MAX_CHARS} characters."),
+            "invalid_request",
+        ));
+    }
+    Ok(prompt.to_string())
+}
+
+fn media_model(value: Option<&Value>) -> Parsed<Option<String>> {
+    match value {
+        None => Ok(None),
+        Some(v) if value_is_empty(v) => Ok(None),
+        Some(v) => {
+            let model = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MediaError::invalid("model must be a non-empty string.", "invalid_request")
+                })?;
+            Ok(Some(model.chars().take(200).collect()))
+        }
+    }
+}
+
+/// One media item per request, like the reference gateway.
+fn media_n(value: Option<&Value>) -> Parsed<()> {
+    let ok = match value {
+        None => true,
+        Some(v) if value_is_empty(v) => true,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f == 1.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().is_ok_and(|f| f == 1.0),
+        Some(_) => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(MediaError::unsupported(
+            "n must be 1; Muse returns one media item per request.",
+        ))
+    }
+}
+
+fn media_size(value: Option<&Value>) -> Parsed<Option<String>> {
+    let raw = match value {
+        None => return Ok(None),
+        Some(v) if value_is_empty(v) => return Ok(None),
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(_) => {
+            return Err(MediaError::invalid(
+                "size must look like WIDTHxHEIGHT (for example 1024x1024) or auto.",
+                "invalid_size",
+            ))
+        }
+    };
+    if raw == "auto" {
+        return Ok(None);
+    }
+    let invalid = || {
+        MediaError::invalid(
+            "size must look like WIDTHxHEIGHT (for example 1024x1024) or auto.",
+            "invalid_size",
+        )
+    };
+    let (w, h) = raw.split_once('x').ok_or_else(invalid)?;
+    let side = |text: &str| -> Parsed<u64> {
+        if text.len() < 2 || text.len() > 4 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        text.parse::<u64>().map_err(|_| invalid())
+    };
+    let (width, height) = (side(w)?, side(h)?);
+    if !(64..=MEDIA_MAX_SIDE).contains(&width)
+        || !(64..=MEDIA_MAX_SIDE).contains(&height)
+        || width * height > MEDIA_MAX_PIXELS
+    {
+        return Err(MediaError::invalid(
+            format!(
+                "size dimensions must be between 64 and {MEDIA_MAX_SIDE} pixels per side \
+                 and at most {MEDIA_MAX_PIXELS} pixels total."
+            ),
+            "invalid_size",
+        ));
+    }
+    Ok(Some(format!("{width}x{height}")))
+}
+
+fn media_seconds(value: Option<&Value>) -> Parsed<Option<u32>> {
+    let raw = match value {
+        None => return Ok(None),
+        Some(v) if value_is_empty(v) => return Ok(None),
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(_) => None,
+    };
+    match raw {
+        Some(f) if f.fract() == 0.0 && (1.0..=30.0).contains(&f) => Ok(Some(f as u32)),
+        _ => Err(MediaError::invalid(
+            "seconds must be an integer between 1 and 30.",
+            "invalid_seconds",
+        )),
+    }
+}
+
+fn media_output_format(value: Option<&Value>) -> Parsed<Option<String>> {
+    match value {
+        None => Ok(None),
+        Some(v) if value_is_empty(v) => Ok(None),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => Ok(Some("jpeg".to_string())),
+            "png" => Ok(Some("png".to_string())),
+            "webp" => Ok(Some("webp".to_string())),
+            _ => Err(MediaError::unsupported(
+                "output_format must be png, jpeg, or webp.",
+            )),
+        },
+        Some(_) => Err(MediaError::unsupported(
+            "output_format must be png, jpeg, or webp.",
+        )),
+    }
+}
+
+/// `true` = b64_json, `false` = url (the default).
+fn media_response_b64(value: Option<&Value>) -> Parsed<bool> {
+    match value {
+        None => Ok(false),
+        Some(v) if value_is_empty(v) => Ok(false),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "url" => Ok(false),
+            "b64_json" => Ok(true),
+            _ => Err(MediaError::unsupported(
+                "response_format must be url or b64_json.",
+            )),
+        },
+        Some(_) => Err(MediaError::unsupported(
+            "response_format must be url or b64_json.",
+        )),
+    }
+}
+
+// -- reference images ---------------------------------------------------------
+
+/// Raster reference allowlist (no SVG, no BMP): declared mime, sniffed
+/// magic bytes, or filename extension must land in this set.
+const RASTER_MIMES: [&str; 7] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/heic",
+    "image/heif",
+    "image/avif",
+];
+
+fn normalize_mime(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn sniff_raster_mime(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 8 && data[..4] == [0x89, b'P', b'N', b'G'] {
+        return Some("image/png");
+    }
+    if data.len() >= 3 && data[..3] == [0xff, 0xd8, 0xff] {
+        return Some("image/jpeg");
+    }
+    if data.len() >= 4 && &data[..4] == b"GIF8" {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let brand = &data[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some("image/avif");
+        }
+        if brand == b"heic" || brand == b"heix" {
+            return Some("image/heic");
+        }
+        if brand == b"mif1" || brand == b"msf1" {
+            return Some("image/heif");
+        }
+    }
+    None
+}
+
+fn mime_for_filename(filename: &str) -> Option<&'static str> {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let ext = base.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn ext_for_mime(mime: &str) -> Option<&'static str> {
+    match normalize_mime(mime).as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "image/avif" => Some("avif"),
+        "video/mp4" => Some("mp4"),
+        "video/quicktime" => Some("mov"),
+        "video/webm" => Some("webm"),
+        _ => None,
+    }
+}
+
+fn sanitize_filename(name: Option<&str>, mime: &str, prefix: &str, index: usize) -> String {
+    let base = name
+        .map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n))
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    match ext_for_mime(mime) {
+        Some(ext) => format!("{prefix}-{index}.{ext}"),
+        None => format!("{prefix}-{index}"),
+    }
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+fn decode_base64(text: &str, index: usize) -> Parsed<Vec<u8>> {
+    use base64::Engine as _;
+    let invalid = || {
+        MediaError::invalid(
+            format!("Reference image {} is not valid base64.", index + 1),
+            "invalid_image",
+        )
+    };
+    let raw: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let body = raw.trim_end_matches('=');
+    if body.is_empty()
+        || raw.len() - body.len() > 2
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        || body.len() % 4 == 1
+    {
+        return Err(invalid());
+    }
+    let mut padded = body.to_string();
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=');
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(padded.as_bytes())
+        .map_err(|_| invalid())?;
+    if data.is_empty() {
+        return Err(invalid());
+    }
+    Ok(data)
+}
+
+fn reference_from_bytes(
+    data: Vec<u8>,
+    mime_hint: Option<&str>,
+    filename: Option<&str>,
+    index: usize,
+) -> Parsed<MediaReference> {
+    if data.is_empty() {
+        return Err(MediaError::invalid(
+            format!("Reference image {} is empty.", index + 1),
+            "invalid_image",
+        ));
+    }
+    let declared = mime_hint.map(normalize_mime).unwrap_or_default();
+    let mime = if RASTER_MIMES.contains(&declared.as_str()) {
+        declared
+    } else if let Some(sniffed) = sniff_raster_mime(&data) {
+        sniffed.to_string()
+    } else if let Some(by_name) = filename.and_then(mime_for_filename) {
+        by_name.to_string()
+    } else {
+        return Err(MediaError::invalid(
+            format!(
+                "Reference image {} must be a raster image (PNG, JPEG, WebP, GIF, HEIC, AVIF).",
+                index + 1
+            ),
+            "invalid_image",
+        ));
+    };
+    Ok(MediaReference {
+        filename: sanitize_filename(filename, &mime, "reference", index + 1),
+        data_base64: b64_encode(&data),
+        mime_type: mime,
+    })
+}
+
+fn is_remote_url(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn parse_data_url(text: &str, index: usize) -> Parsed<(String, Vec<u8>)> {
+    let invalid = |message: &str| MediaError::invalid(message.to_string(), "invalid_image");
+    let comma = text
+        .find(',')
+        .ok_or_else(|| invalid("Invalid data URL: missing comma."))?;
+    let meta = &text[5..comma];
+    let mut parts = meta.split(';');
+    let mime = normalize_mime(parts.next().unwrap_or(""));
+    if !parts.any(|part| part.trim().eq_ignore_ascii_case("base64")) {
+        return Err(invalid("Only base64 data URLs are supported."));
+    }
+    Ok((mime, decode_base64(&text[comma + 1..], index)?))
+}
+
+fn reference_from_json(value: &Value, index: usize) -> Parsed<MediaReference> {
+    let remote = || {
+        MediaError::invalid(
+            "Remote image URLs are not fetched; send inline image data or upload the file.",
+            "invalid_image",
+        )
+    };
+    match value {
+        Value::String(text) => {
+            if text.trim_start().to_ascii_lowercase().starts_with("data:") {
+                let (mime, data) = parse_data_url(text.trim(), index)?;
+                reference_from_bytes(data, Some(&mime), None, index)
+            } else if is_remote_url(text) {
+                Err(remote())
+            } else {
+                let data = decode_base64(text, index)?;
+                reference_from_bytes(data, None, None, index)
+            }
+        }
+        Value::Object(obj) => {
+            let filename = obj
+                .get("filename")
+                .or_else(|| obj.get("name"))
+                .and_then(Value::as_str);
+            let mime = ["mime_type", "mimeType", "content_type", "contentType"]
+                .iter()
+                .find_map(|key| obj.get(*key).and_then(Value::as_str));
+            // First present source wins, in the reference gateway's order.
+            let mut source: Option<&Value> = None;
+            for key in ["data_url", "dataUrl", "url"] {
+                if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+                    source = Some(v);
+                    break;
+                }
+            }
+            if source.is_none() {
+                if let Some(v) = obj
+                    .get("image_url")
+                    .and_then(|v| v.get("url"))
+                    .filter(|v| !v.is_null())
+                {
+                    source = Some(v);
+                }
+            }
+            if source.is_none() {
+                for key in ["data", "file_data"] {
+                    if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+                        source = Some(v);
+                        break;
+                    }
+                }
+            }
+            let source = source.and_then(Value::as_str).ok_or_else(|| {
+                MediaError::invalid(
+                    format!("Reference image {} is missing data.", index + 1),
+                    "invalid_image",
+                )
+            })?;
+            if source
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("data:")
+            {
+                let (data_mime, data) = parse_data_url(source.trim(), index)?;
+                reference_from_bytes(data, mime.or(Some(data_mime.as_str())), filename, index)
+            } else if is_remote_url(source) {
+                Err(remote())
+            } else {
+                let data = decode_base64(source, index)?;
+                reference_from_bytes(data, mime, filename, index)
+            }
+        }
+        _ => Err(MediaError::invalid(
+            format!("Reference image {} is not an image or data URL.", index + 1),
+            "invalid_image",
+        )),
+    }
+}
+
+fn references_from_json(value: Option<&Value>) -> Parsed<Vec<MediaReference>> {
+    let items: Vec<&Value> = match value {
+        None => Vec::new(),
+        Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(single) => vec![single],
+    };
+    if items.len() > MEDIA_MAX_REFERENCES {
+        return Err(MediaError::invalid(
+            format!("At most {MEDIA_MAX_REFERENCES} reference images are supported per request."),
+            "invalid_request",
+        ));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| reference_from_json(item, index))
+        .collect()
+}
+
+// -- multipart (bounded, own parser) -------------------------------------------
+
+struct MultipartFile {
+    field: String,
+    filename: String,
+    content_type: String,
+    data: Vec<u8>,
+}
+
+struct Multipart {
+    fields: Vec<(String, String)>,
+    files: Vec<MultipartFile>,
+}
+
+impl Multipart {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+    fn has_mask(&self) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.field == "mask" || file.field == "mask[]")
+            || self.field("mask").is_some_and(|v| !v.is_empty())
+    }
+    fn reference_files(&self, names: &[&str]) -> Vec<&MultipartFile> {
+        self.files
+            .iter()
+            .filter(|file| names.contains(&file.field.as_str()))
+            // A browser's empty file input (no filename, no bytes) is
+            // "no file chosen", not an empty reference image.
+            .filter(|file| !(file.filename.is_empty() && file.data.is_empty()))
+            .collect()
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from >= haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|pos| pos + from)
+}
+
+/// `key=value` / `key="va\"lue"` parameter from a Content-Disposition.
+fn disposition_param(disposition: &str, key: &str) -> Option<String> {
+    let lower = disposition.to_ascii_lowercase();
+    let mut search_from = 0;
+    loop {
+        let at = lower[search_from..].find(key)? + search_from;
+        let before_ok = at == 0
+            || disposition[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c == ';' || c.is_whitespace());
+        let rest = disposition[at + key.len()..].trim_start();
+        if before_ok && rest.starts_with('=') {
+            let value = rest[1..].trim_start();
+            if let Some(quoted) = value.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = quoted.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            if let Some(next) = chars.next() {
+                                out.push(next);
+                            }
+                        }
+                        '"' => return Some(out),
+                        _ => out.push(c),
+                    }
+                }
+                return Some(out);
+            }
+            let end = value
+                .find(|c: char| c == ';' || c.is_whitespace())
+                .unwrap_or(value.len());
+            return Some(value[..end].to_string());
+        }
+        search_from = at + key.len();
+    }
+}
+
+fn parse_multipart(body: &[u8], content_type: &str) -> Parsed<Multipart> {
+    let invalid = |message: &str| MediaError::invalid(message.to_string(), "invalid_multipart");
+    let mut params = content_type.split(';');
+    let main = params.next().unwrap_or("").trim().to_ascii_lowercase();
+    if main != "multipart/form-data" {
+        return Err(invalid("Content-Type must be multipart/form-data."));
+    }
+    let boundary = params
+        .filter_map(|param| param.trim().split_once('='))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case("boundary"))
+        .map(|(_, value)| value.trim().trim_matches('"').trim().to_string())
+        .filter(|b| !b.is_empty() && b.len() <= 200 && !b.contains(['\r', '\n']))
+        .ok_or_else(|| invalid("Multipart boundary is missing or invalid."))?;
+
+    let delimiter = format!("--{boundary}").into_bytes();
+    let crlf_delimiter = format!("\r\n--{boundary}").into_bytes();
+    let lf_delimiter = format!("\n--{boundary}").into_bytes();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<MultipartFile> = Vec::new();
+    let mut pos = find_bytes(body, &delimiter, 0)
+        .ok_or_else(|| invalid("Multipart body has no boundary."))?
+        + delimiter.len();
+    let mut parts = 0usize;
+    loop {
+        if body.get(pos) == Some(&b'-') && body.get(pos + 1) == Some(&b'-') {
+            break;
+        }
+        if body.get(pos) == Some(&b'\r') && body.get(pos + 1) == Some(&b'\n') {
+            pos += 2;
+        } else if body.get(pos) == Some(&b'\n') {
+            pos += 1;
+        } else {
+            return Err(invalid("Malformed multipart boundary."));
+        }
+        let crlf_end = find_bytes(body, b"\r\n\r\n", pos);
+        let lf_end = find_bytes(body, b"\n\n", pos);
+        let (header_end, sep) = match (crlf_end, lf_end) {
+            (Some(c), Some(l)) if l < c => (l, 2),
+            (Some(c), _) => (c, 4),
+            (None, Some(l)) => (l, 2),
+            (None, None) => return Err(invalid("Malformed multipart part headers.")),
+        };
+        if header_end - pos > 32 * 1024 {
+            return Err(invalid("Malformed multipart part headers."));
+        }
+        let raw_headers = String::from_utf8_lossy(&body[pos..header_end]).into_owned();
+        let mut disposition = String::new();
+        let mut part_content_type = String::new();
+        for line in raw_headers.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "content-disposition" => disposition = value.trim().to_string(),
+                    "content-type" => part_content_type = value.trim().to_string(),
+                    _ => {}
+                }
+            }
+        }
+        let data_start = header_end + sep;
+        let (data_end, after) = match find_bytes(body, &crlf_delimiter, data_start) {
+            Some(end) => (end, 2),
+            None => match find_bytes(body, &lf_delimiter, data_start) {
+                Some(end) => (end, 1),
+                None => return Err(invalid("Multipart body is missing its closing boundary.")),
+            },
+        };
+        let data = &body[data_start..data_end];
+        parts += 1;
+        if parts > 64 {
+            return Err(invalid("Too many multipart fields."));
+        }
+        if let Some(name) = disposition_param(&disposition, "name") {
+            if let Some(filename) = disposition_param(&disposition, "filename") {
+                files.push(MultipartFile {
+                    field: name,
+                    filename,
+                    content_type: {
+                        let mime = normalize_mime(&part_content_type);
+                        if mime.is_empty() {
+                            "application/octet-stream".to_string()
+                        } else {
+                            mime
+                        }
+                    },
+                    data: data.to_vec(),
+                });
+            } else {
+                fields.push((name, String::from_utf8_lossy(data).into_owned()));
+            }
+        }
+        pos = data_end + after + delimiter.len();
+    }
+    Ok(Multipart { fields, files })
+}
+
+// -- unified media input --------------------------------------------------------
+
+enum MediaInput {
+    Json(Value),
+    Multipart(Multipart),
+}
+
+impl MediaInput {
+    /// Raw field as a JSON value either way, so the validators above
+    /// share one path (multipart fields arrive as strings).
+    fn raw(&self, key: &str) -> Option<Value> {
+        match self {
+            MediaInput::Json(body) => body.get(key).cloned(),
+            MediaInput::Multipart(form) => form.field(key).map(|v| Value::String(v.to_string())),
+        }
+    }
+}
+
+fn read_media_input(headers: &HeaderMap, bytes: &Bytes) -> Parsed<MediaInput> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        return parse_multipart(bytes, content_type).map(MediaInput::Multipart);
+    }
+    parse_body(bytes)
+        .map(MediaInput::Json)
+        .map_err(|msg| MediaError::invalid(msg, "invalid_request"))
+}
+
+struct ParsedMedia {
+    request: MediaRequest,
+    model: Option<String>,
+    response_b64: bool,
+}
+
+fn parse_image_generation(body: &Value) -> Parsed<ParsedMedia> {
+    // Validation order matches the reference: prompt, model, n, size,
+    // response_format, output_format.
+    let prompt = media_prompt(body.get("prompt"))?;
+    let model = media_model(body.get("model"))?;
+    media_n(body.get("n"))?;
+    let size = media_size(body.get("size"))?;
+    let response_b64 = media_response_b64(body.get("response_format"))?;
+    let output_format = media_output_format(body.get("output_format"))?;
+    Ok(ParsedMedia {
+        model,
+        response_b64,
+        request: MediaRequest {
+            kind: MediaKind::Image,
+            prompt,
+            size,
+            seconds: None,
+            output_format,
+            references: Vec::new(),
+        },
+    })
+}
+
+fn mask_unsupported() -> MediaError {
+    MediaError::unsupported(
+        "mask is not supported by Muse image edits; describe the edit in prompt instead.",
+    )
+}
+
+fn parse_image_edit(input: &MediaInput) -> Parsed<ParsedMedia> {
+    let references = match input {
+        MediaInput::Multipart(form) => {
+            if form.has_mask() {
+                return Err(mask_unsupported());
+            }
+            let files = form.reference_files(&["image", "image[]"]);
+            if files.len() > MEDIA_MAX_REFERENCES {
+                return Err(MediaError::invalid(
+                    format!(
+                        "At most {MEDIA_MAX_REFERENCES} reference images are supported per request."
+                    ),
+                    "invalid_request",
+                ));
+            }
+            files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    reference_from_bytes(
+                        file.data.clone(),
+                        Some(&file.content_type),
+                        Some(&file.filename),
+                        index,
+                    )
+                })
+                .collect::<Parsed<Vec<_>>>()?
+        }
+        MediaInput::Json(body) => {
+            if body.get("mask").is_some_and(|v| !value_is_empty(v)) {
+                return Err(mask_unsupported());
+            }
+            references_from_json(body.get("image").or_else(|| body.get("images")))?
+        }
+    };
+    if references.is_empty() {
+        return Err(MediaError::invalid(
+            "image is required for /v1/images/edits.",
+            "invalid_request",
+        ));
+    }
+    let prompt = media_prompt(input.raw("prompt").as_ref())?;
+    let model = media_model(input.raw("model").as_ref())?;
+    media_n(input.raw("n").as_ref())?;
+    let size = media_size(input.raw("size").as_ref())?;
+    let response_b64 = media_response_b64(input.raw("response_format").as_ref())?;
+    let output_format = media_output_format(input.raw("output_format").as_ref())?;
+    Ok(ParsedMedia {
+        model,
+        response_b64,
+        request: MediaRequest {
+            kind: MediaKind::Image,
+            prompt,
+            size,
+            seconds: None,
+            output_format,
+            references,
+        },
+    })
+}
+
+fn parse_video(input: &MediaInput) -> Parsed<ParsedMedia> {
+    let references = match input {
+        MediaInput::Multipart(form) => {
+            let files =
+                form.reference_files(&["input_reference", "input_reference[]", "image", "image[]"]);
+            files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    reference_from_bytes(
+                        file.data.clone(),
+                        Some(&file.content_type),
+                        Some(&file.filename),
+                        index,
+                    )
+                })
+                .collect::<Parsed<Vec<_>>>()?
+        }
+        MediaInput::Json(body) => references_from_json(
+            body.get("input_reference")
+                .or_else(|| body.get("image"))
+                .or_else(|| body.get("images")),
+        )?,
+    };
+    if references.len() > 1 {
+        return Err(MediaError::invalid(
+            "Videos accept at most one input_reference image.",
+            "invalid_request",
+        ));
+    }
+    let prompt = media_prompt(input.raw("prompt").as_ref())?;
+    let model = media_model(input.raw("model").as_ref())?;
+    media_n(input.raw("n").as_ref())?;
+    let size = media_size(input.raw("size").as_ref())?;
+    let seconds = media_seconds(input.raw("seconds").as_ref())?;
+    Ok(ParsedMedia {
+        model,
+        response_b64: false,
+        request: MediaRequest {
+            kind: MediaKind::Video,
+            prompt,
+            size,
+            seconds,
+            output_format: None,
+            references,
+        },
+    })
+}
+
+// -- media handlers -------------------------------------------------------------
+
+fn media_unavailable() -> Response {
+    openai_error_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "media generation is not configured on this server",
+        "server_error",
+        "media_unavailable",
+    )
+}
+
+fn require_media(state: &ServerState) -> Result<Arc<dyn MediaEngine>, Response> {
+    state.media.clone().ok_or_else(media_unavailable)
+}
+
+/// Engine errors map exactly like the chat routes: status passthrough,
+/// fixed secret-free message.
+fn media_engine_error(error: EngineError) -> Response {
+    openai_error(
+        status_of(error.status_code),
+        error.safe_message(),
+        "server_error",
+    )
+}
+
+/// Absolute URL from a well-formed Host header, else the bare path
+/// (relative URLs break strict OpenAI clients less than a forged host).
+fn media_url(headers: &HeaderMap, id: &str) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 255
+                && host
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'))
+        });
+    match host {
+        Some(host) => format!("http://{host}/v1/media/{id}"),
+        None => format!("/v1/media/{id}"),
+    }
+}
+
+fn pick_asset(assets: Vec<MediaAsset>, kind: MediaKind) -> Option<MediaAsset> {
+    let mut fallback = None;
+    for asset in assets {
+        if asset.kind == kind {
+            return Some(asset);
+        }
+        if fallback.is_none() {
+            fallback = Some(asset);
+        }
+    }
+    fallback
+}
+
+async fn run_image(state: &ServerState, parsed: ParsedMedia, headers: &HeaderMap) -> Response {
+    let engine = match require_media(state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    let result = match engine.generate_media(parsed.request).await {
+        Ok(result) => result,
+        Err(error) => return media_engine_error(error),
+    };
+    let Some(asset) = pick_asset(result.assets, MediaKind::Image) else {
+        return openai_error_code(
+            StatusCode::BAD_GATEWAY,
+            "Muse did not return a generated image.",
+            "api_error",
+            "media_not_generated",
+        );
+    };
+    let item = if parsed.response_b64 {
+        json!({"b64_json": b64_encode(&asset.data)})
+    } else {
+        let id = state.media_store.put(&asset);
+        json!({"url": media_url(headers, &id)})
+    };
+    Json(json!({"created": now_secs(), "data": [item]})).into_response()
+}
+
+async fn images_generations(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(body) => body,
+        Err(msg) => {
+            return MediaError::invalid(msg, "invalid_request").response();
+        }
+    };
+    let parsed = parse_image_generation(&body);
+    match parsed {
+        Ok(parsed) => run_image(&state, parsed, &headers).await,
+        Err(error) => error.response(),
+    }
+}
+
+async fn images_edits(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let parsed = read_media_input(&headers, &bytes).and_then(|input| parse_image_edit(&input));
+    match parsed {
+        Ok(parsed) => run_image(&state, parsed, &headers).await,
+        Err(error) => error.response(),
+    }
+}
+
+fn media_bytes_response(mime_type: &str, filename: &str, data: Vec<u8>) -> Response {
+    let mime = normalize_mime(mime_type);
+    let content_type = if !mime.is_empty()
+        && mime
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'+'))
+    {
+        mime
+    } else {
+        "application/octet-stream".to_string()
+    };
+    let safe_name: String = filename
+        .chars()
+        .map(|c| {
+            if matches!(c, '"' | '\\') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, data.len().to_string())
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("inline; filename=\"{safe_name}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(data))
+        .expect("media response headers are sanitized")
+}
+
+async fn media_get(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match state.media_store.get(&id) {
+        Some(entry) => media_bytes_response(&entry.mime_type, &entry.filename, entry.data),
+        None => openai_error_code(
+            StatusCode::NOT_FOUND,
+            "Media not found or expired.",
+            "invalid_request_error",
+            "media_not_found",
+        ),
+    }
+}
+
+fn video_object(task: &VideoTask) -> Value {
+    let seconds = task.seconds.or(task.actual_seconds);
+    let size = task.size.clone().or_else(|| task.actual_size.clone());
+    json!({
+        "id": task.id,
+        "object": "video",
+        "model": task.model,
+        "status": task.status.as_str(),
+        "progress": task.progress,
+        "created_at": task.created_at,
+        "completed_at": task.completed_at,
+        "expires_at": task.expires_at,
+        "seconds": seconds.map(|s| s.to_string()),
+        "size": size,
+        "error": if task.status == VideoStatus::Failed {
+            let (message, code) = task.error.clone().unwrap_or_else(|| {
+                ("Video generation failed.".to_string(), "video_generation_failed".to_string())
+            });
+            json!({"message": message, "code": code})
+        } else {
+            Value::Null
+        },
+    })
+}
+
+fn video_not_found() -> Response {
+    openai_error_code(
+        StatusCode::NOT_FOUND,
+        "Video not found.",
+        "invalid_request_error",
+        "video_not_found",
+    )
+}
+
+async fn videos_create(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let parsed = match read_media_input(&headers, &bytes).and_then(|input| parse_video(&input)) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.response(),
+    };
+    let engine = match require_media(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    let now = now_secs();
+    let task = VideoTask {
+        id: format!("video_{}", uuid::Uuid::new_v4().simple()),
+        model: parsed
+            .model
+            .clone()
+            .unwrap_or_else(|| MODEL_ALIAS.to_string()),
+        status: VideoStatus::Queued,
+        progress: 0,
+        created_at: now,
+        completed_at: None,
+        expires_at: now + MEDIA_TTL_SECS,
+        seconds: parsed.request.seconds,
+        size: parsed.request.size.clone(),
+        actual_seconds: None,
+        actual_size: None,
+        media_id: None,
+        error: None,
+    };
+    let snapshot = video_object(&task);
+    let task_id = task.id.clone();
+    state.video_tasks.create(task);
+    let tasks = state.video_tasks.clone();
+    let store = state.media_store.clone();
+    let slots = state.video_slots.clone();
+    let request = parsed.request;
+    tokio::spawn(async move {
+        // Excess tasks wait here, still `queued`; a task deleted while
+        // waiting never reaches the engine. There is no abort handle
+        // for a running generation: deletion discards its result.
+        let Ok(_permit) = slots.acquire_owned().await else {
+            return;
+        };
+        if tasks.get(&task_id).is_none() {
+            return;
+        }
+        tasks.update(&task_id, |task| {
+            task.status = VideoStatus::InProgress;
+            task.progress = 25;
+        });
+        let outcome = engine.generate_media(request).await;
+        match outcome {
+            Ok(result) => match pick_asset(result.assets, MediaKind::Video) {
+                Some(asset) => {
+                    if tasks.get(&task_id).is_none() {
+                        return;
+                    }
+                    let media_id = store.put(&asset);
+                    let actual_seconds = asset
+                        .duration_ms
+                        .map(|ms| ((ms as f64 / 1000.0).round() as u32).max(1));
+                    let actual_size = match (asset.width, asset.height) {
+                        (Some(w), Some(h)) => Some(format!("{w}x{h}")),
+                        _ => None,
+                    };
+                    tasks.update(&task_id, |task| {
+                        task.media_id = Some(media_id);
+                        task.actual_seconds = actual_seconds;
+                        task.actual_size = actual_size;
+                        task.status = VideoStatus::Completed;
+                        task.progress = 100;
+                        task.completed_at = Some(now_secs());
+                        task.expires_at = now_secs() + MEDIA_TTL_SECS;
+                    });
+                }
+                None => {
+                    tasks.update(&task_id, |task| {
+                        task.status = VideoStatus::Failed;
+                        task.progress = 100;
+                        task.completed_at = Some(now_secs());
+                        task.error = Some((
+                            "Muse did not return a generated video.".to_string(),
+                            "media_not_generated".to_string(),
+                        ));
+                    });
+                }
+            },
+            Err(error) => {
+                tasks.update(&task_id, |task| {
+                    task.status = VideoStatus::Failed;
+                    task.progress = 100;
+                    task.completed_at = Some(now_secs());
+                    task.error = Some((
+                        error.safe_message().to_string(),
+                        "video_generation_failed".to_string(),
+                    ));
+                });
+            }
+        }
+    });
+    Json(snapshot).into_response()
+}
+
+async fn videos_list(State(state): State<ServerState>) -> Json<Value> {
+    let data: Vec<Value> = state.video_tasks.list().iter().map(video_object).collect();
+    Json(json!({"object": "list", "data": data}))
+}
+
+async fn videos_get(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match state.video_tasks.get(&id) {
+        Some(task) => Json(video_object(&task)).into_response(),
+        None => video_not_found(),
+    }
+}
+
+async fn videos_content(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    let Some(task) = state.video_tasks.get(&id) else {
+        return video_not_found();
+    };
+    match task.status {
+        VideoStatus::Failed => {
+            let (message, code) = task.error.clone().unwrap_or_else(|| {
+                (
+                    "Video generation failed.".to_string(),
+                    "video_generation_failed".to_string(),
+                )
+            });
+            openai_error_code(StatusCode::CONFLICT, &message, "api_error", &code)
+        }
+        VideoStatus::Completed => match task
+            .media_id
+            .as_deref()
+            .and_then(|media_id| state.media_store.get(media_id))
+        {
+            Some(entry) => media_bytes_response(&entry.mime_type, &entry.filename, entry.data),
+            None => openai_error_code(
+                StatusCode::GONE,
+                "Generated video has expired.",
+                "invalid_request_error",
+                "media_expired",
+            ),
+        },
+        VideoStatus::Queued | VideoStatus::InProgress => openai_error_code(
+            StatusCode::CONFLICT,
+            "Video is still generating; poll GET /v1/videos/:id first.",
+            "invalid_request_error",
+            "video_not_ready",
+        ),
+    }
+}
+
+async fn videos_delete(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match state.video_tasks.remove(&id) {
+        Some(task) => {
+            if let Some(media_id) = &task.media_id {
+                state.media_store.remove(media_id);
+            }
+            Json(json!({"id": task.id, "object": "video.deleted", "deleted": true})).into_response()
+        }
+        None => video_not_found(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Chunk, FakeEngine};
+    use crate::types::{Chunk, FakeEngine, FakeMediaEngine, MediaAsset, MediaKind};
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
 
@@ -2005,7 +3506,8 @@ mod tests {
             .unwrap();
         let (_, _, text) = send(app(FakeEngine::text("x")), req).await;
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["data"].as_array().unwrap().len(), 1);
+        assert_eq!(value["data"].as_array().unwrap().len(), 2);
+        assert_eq!(value["data"][1]["id"], "muse-spark-1.3");
         assert_eq!(value["data"][0]["object"], "model");
         assert!(value["data"][0]["created"].as_u64().unwrap() > 0);
     }
@@ -2493,5 +3995,644 @@ mod tests {
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["choices"][0]["message"]["content"], "hello");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- media ----------------------------------------------------------------
+
+    fn media_state() -> ServerState {
+        ServerState::new(Arc::new(FakeEngine::text("x")))
+            .with_media(Arc::new(FakeMediaEngine::default()))
+    }
+
+    fn media_app() -> Router {
+        router(media_state())
+    }
+
+    async fn send_raw(app: Router, req: HttpRequest<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let response = app.oneshot(req).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    fn get_req(path: &str) -> HttpRequest<Body> {
+        HttpRequest::builder()
+            .uri(path)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn json_of(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
+    fn fake_png() -> Vec<u8> {
+        FakeMediaEngine::default().asset.data
+    }
+
+    #[tokio::test]
+    async fn image_generations_b64_url_and_media_get() {
+        let app = media_app();
+        // b64_json round-trips the fake PNG bytes exactly.
+        let (status, _, bytes) = send_raw(
+            app.clone(),
+            post(
+                "/v1/images/generations",
+                r#"{"prompt":"a cat","size":"1024x1024","output_format":"png","response_format":"b64_json"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let value = json_of(&bytes);
+        assert!(value["created"].as_u64().is_some());
+        let encoded = value["data"][0]["b64_json"].as_str().unwrap();
+        assert_eq!(decode_base64(encoded, 0).unwrap(), fake_png());
+
+        // Default url form: absolute from a valid Host, then GET serves
+        // the same bytes with the media headers.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header("content-type", "application/json")
+            .header("host", "example.test:8765")
+            .body(Body::from(r#"{"prompt":"a cat"}"#.to_string()))
+            .unwrap();
+        let (status, _, bytes) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let url = json_of(&bytes)["data"][0]["url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let path = url
+            .strip_prefix("http://example.test:8765")
+            .unwrap_or_else(|| panic!("unexpected url {url}"))
+            .to_string();
+        assert!(path.starts_with("/v1/media/media_"), "{path}");
+        let (status, headers, bytes) = send_raw(app.clone(), get_req(&path)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, fake_png());
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert!(headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("inline; filename="));
+
+        // A Host outside the safe charset falls back to the bare path.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header("content-type", "application/json")
+            .header("host", "evil host!")
+            .body(Body::from(r#"{"prompt":"a cat"}"#.to_string()))
+            .unwrap();
+        let (status, _, bytes) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let value = json_of(&bytes);
+        let url = value["data"][0]["url"].as_str().unwrap();
+        assert!(url.starts_with("/v1/media/media_"), "{url}");
+
+        let (status, _, bytes) = send_raw(app, get_req("/v1/media/media_nope")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_of(&bytes)["error"]["code"], "media_not_found");
+    }
+
+    #[tokio::test]
+    async fn image_edits_json_and_multipart() {
+        let app = media_app();
+        let data_url = format!("data:image/png;base64,{}", b64_encode(&fake_png()));
+        // JSON data URL, object form, and bare base64 all work.
+        for image in [
+            json!(data_url),
+            json!({"image_url": {"url": data_url}}),
+            json!({"data": b64_encode(&fake_png()), "mime_type": "image/png"}),
+            json!([data_url]),
+        ] {
+            let body = json!({
+                "prompt": "make it blue",
+                "image": image,
+                "response_format": "b64_json",
+            })
+            .to_string();
+            let (status, _, bytes) = send_raw(app.clone(), post("/v1/images/edits", &body)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert!(json_of(&bytes)["data"][0]["b64_json"].is_string());
+        }
+        // Remote URLs are never fetched; mask and missing image reject.
+        for (body, code) in [
+            (
+                json!({"prompt": "x", "image": "https://example.test/a.png"}),
+                "invalid_image",
+            ),
+            (
+                json!({"prompt": "x", "image": {"url": "http://example.test/a.png"}}),
+                "invalid_image",
+            ),
+            (
+                json!({"prompt": "x", "image": data_url, "mask": data_url}),
+                "unsupported_parameter",
+            ),
+            (json!({"prompt": "x"}), "invalid_request"),
+            (
+                json!({"prompt": "x", "image": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="}),
+                "invalid_image",
+            ),
+        ] {
+            let (status, _, bytes) =
+                send_raw(app.clone(), post("/v1/images/edits", &body.to_string())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(json_of(&bytes)["error"]["code"], code, "{body}");
+        }
+
+        // Multipart: text fields + one image file.
+        let boundary = "----bridge-test-boundary";
+        let mut body: Vec<u8> = Vec::new();
+        let part = |body: &mut Vec<u8>, headers: &str, data: &[u8]| {
+            body.extend_from_slice(format!("--{boundary}\r\n{headers}\r\n\r\n").as_bytes());
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        };
+        part(
+            &mut body,
+            "Content-Disposition: form-data; name=\"prompt\"",
+            b"make it blue",
+        );
+        part(
+            &mut body,
+            "Content-Disposition: form-data; name=\"response_format\"",
+            b"b64_json",
+        );
+        part(
+            &mut body,
+            "Content-Disposition: form-data; name=\"image\"; filename=\"ref.png\"\r\nContent-Type: image/png",
+            &fake_png(),
+        );
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/images/edits")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let (status, _, bytes) = send_raw(app.clone(), req).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(json_of(&bytes)["data"][0]["b64_json"].is_string());
+
+        // Multipart mask file and missing image reject; garbage body too.
+        let mut body: Vec<u8> = Vec::new();
+        part(
+            &mut body,
+            "Content-Disposition: form-data; name=\"prompt\"",
+            b"x",
+        );
+        part(
+            &mut body,
+            "Content-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png",
+            &fake_png(),
+        );
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/images/edits")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let (status, _, bytes) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&bytes)["error"]["code"], "unsupported_parameter");
+
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/images/edits")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from("no boundaries here".to_string()))
+            .unwrap();
+        let (status, _, bytes) = send_raw(app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&bytes)["error"]["code"], "invalid_multipart");
+    }
+
+    /// Media engine that takes a beat, so queued/in_progress and the
+    /// 409 not-ready path are observable deterministically.
+    struct SlowMediaEngine;
+
+    #[async_trait::async_trait]
+    impl MediaEngine for SlowMediaEngine {
+        async fn generate_media(
+            &self,
+            _req: MediaRequest,
+        ) -> Result<crate::types::MediaResult, EngineError> {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok(crate::types::MediaResult {
+                assets: vec![MediaAsset {
+                    kind: MediaKind::Video,
+                    mime_type: "video/mp4".to_string(),
+                    filename: "video.mp4".to_string(),
+                    data: b"fake-mp4-bytes".to_vec(),
+                    width: Some(1280),
+                    height: Some(720),
+                    duration_ms: Some(4000),
+                }],
+                text: String::new(),
+            })
+        }
+    }
+
+    async fn poll_video(app: &Router, id: &str) -> Value {
+        for _ in 0..200 {
+            let (status, _, bytes) =
+                send_raw(app.clone(), get_req(&format!("/v1/videos/{id}"))).await;
+            assert_eq!(status, StatusCode::OK);
+            let value = json_of(&bytes);
+            if value["status"] == "completed" || value["status"] == "failed" {
+                return value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("video {id} never finished");
+    }
+
+    #[tokio::test]
+    async fn videos_full_lifecycle() {
+        let state =
+            ServerState::new(Arc::new(FakeEngine::text("x"))).with_media(Arc::new(SlowMediaEngine));
+        let app = router(state);
+        let (status, _, bytes) = send_raw(
+            app.clone(),
+            post(
+                "/v1/videos",
+                r#"{"prompt":"a cat runs","seconds":4,"size":"1280x720"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let created = json_of(&bytes);
+        let id = created["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("video_"), "{id}");
+        assert!(!id.contains('-'), "{id}");
+        assert_eq!(created["object"], "video");
+        assert_eq!(created["status"], "queued");
+        assert_eq!(created["progress"], 0);
+        assert_eq!(created["seconds"], "4");
+        assert_eq!(created["size"], "1280x720");
+        assert_eq!(created["completed_at"], Value::Null);
+        assert_eq!(created["error"], Value::Null);
+
+        // Content before completion is a 409, not empty bytes.
+        let (status, _, bytes) =
+            send_raw(app.clone(), get_req(&format!("/v1/videos/{id}/content"))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json_of(&bytes)["error"]["code"], "video_not_ready");
+
+        let done = poll_video(&app, &id).await;
+        assert_eq!(done["status"], "completed", "{done}");
+        assert_eq!(done["progress"], 100);
+        assert!(done["completed_at"].as_u64().is_some());
+        assert!(done["expires_at"].as_u64().is_some());
+
+        let (status, headers, bytes) =
+            send_raw(app.clone(), get_req(&format!("/v1/videos/{id}/content"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, b"fake-mp4-bytes");
+        assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+        let (status, _, bytes) = send_raw(app.clone(), get_req("/v1/videos")).await;
+        assert_eq!(status, StatusCode::OK);
+        let list = json_of(&bytes);
+        assert_eq!(list["object"], "list");
+        assert!(list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == id));
+
+        let req = HttpRequest::builder()
+            .method("DELETE")
+            .uri(format!("/v1/videos/{id}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, bytes) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_of(&bytes),
+            json!({"id": id, "object": "video.deleted", "deleted": true})
+        );
+        let (status, _, bytes) = send_raw(app.clone(), get_req(&format!("/v1/videos/{id}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_of(&bytes)["error"]["code"], "video_not_found");
+        let (status, _, _) = send_raw(app, get_req(&format!("/v1/videos/{id}/content"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn videos_failed_engine_and_multipart_reference() {
+        let state = ServerState::new(Arc::new(FakeEngine::text("x")))
+            .with_media(Arc::new(FakeMediaEngine::failing(502)));
+        let app = router(state);
+        // Multipart create with one input_reference image.
+        let boundary = "----bridge-video-boundary";
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nanimate\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"seconds\"\r\n\r\n5\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"input_reference\"; filename=\"ref.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&fake_png());
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/videos")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let (status, _, bytes) = send_raw(app.clone(), req).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let id = json_of(&bytes)["id"].as_str().unwrap().to_string();
+        let done = poll_video(&app, &id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["progress"], 100);
+        assert_eq!(done["error"]["code"], "video_generation_failed");
+        assert_eq!(done["seconds"], "5");
+        let (status, _, bytes) = send_raw(app, get_req(&format!("/v1/videos/{id}/content"))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json_of(&bytes)["error"]["code"], "video_generation_failed");
+    }
+
+    #[tokio::test]
+    async fn media_validation_errors() {
+        let app = media_app();
+        let long_prompt = "a".repeat(8001);
+        let cases: Vec<(&str, Value, &str)> = vec![
+            ("/v1/images/generations", json!({}), "invalid_request"),
+            (
+                "/v1/images/generations",
+                json!({"prompt": "  "}),
+                "invalid_request",
+            ),
+            (
+                "/v1/images/generations",
+                json!({"prompt": long_prompt}),
+                "invalid_request",
+            ),
+            (
+                "/v1/images/generations",
+                json!({"prompt": "x", "n": 2}),
+                "unsupported_parameter",
+            ),
+            (
+                "/v1/images/generations",
+                json!({"prompt": "x", "size": "32x32"}),
+                "invalid_size",
+            ),
+            (
+                "/v1/images/generations",
+                json!({"prompt": "x", "size": "8192x8192"}),
+                "invalid_size",
+            ),
+            (
+                "/v1/images/generations",
+                json!({"prompt": "x", "size": "big"}),
+                "invalid_size",
+            ),
+            (
+                "/v1/images/generations",
+                json!({"prompt": "x", "output_format": "gif"}),
+                "unsupported_parameter",
+            ),
+            (
+                "/v1/images/generations",
+                json!({"prompt": "x", "response_format": "xml"}),
+                "unsupported_parameter",
+            ),
+            (
+                "/v1/videos",
+                json!({"prompt": "x", "seconds": 0}),
+                "invalid_seconds",
+            ),
+            (
+                "/v1/videos",
+                json!({"prompt": "x", "seconds": 31}),
+                "invalid_seconds",
+            ),
+            (
+                "/v1/videos",
+                json!({"prompt": "x", "seconds": "abc"}),
+                "invalid_seconds",
+            ),
+            (
+                "/v1/videos",
+                json!({"prompt": "x", "size": "16x16"}),
+                "invalid_size",
+            ),
+        ];
+        for (path, body, code) in cases {
+            let (status, _, bytes) = send_raw(app.clone(), post(path, &body.to_string())).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{path} {body}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert_eq!(json_of(&bytes)["error"]["code"], code, "{path} {body}");
+        }
+        // size auto and n=1 are accepted; >8 references and >1 video
+        // reference are not.
+        let (status, _, _) = send_raw(
+            app.clone(),
+            post(
+                "/v1/images/generations",
+                r#"{"prompt":"x","n":1,"size":"auto","response_format":"b64_json"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let data_url = format!("data:image/png;base64,{}", b64_encode(&fake_png()));
+        let many = json!({"prompt": "x", "image": vec![data_url.clone(); 9]});
+        let (status, _, bytes) =
+            send_raw(app.clone(), post("/v1/images/edits", &many.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&bytes)["error"]["code"], "invalid_request");
+        let two = json!({"prompt": "x", "input_reference": [data_url.clone(), data_url]});
+        let (status, _, bytes) = send_raw(app, post("/v1/videos", &two.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&bytes)["error"]["code"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn media_auth_scopes_unavailable_and_models_alias() {
+        // A models-only key reads models but not media (chat class).
+        let state = ServerState::with_admin_key_scopes(
+            Arc::new(FakeEngine::text("x")),
+            Some("test-key".to_string()),
+            Some("models"),
+        )
+        .with_media(Arc::new(FakeMediaEngine::default()));
+        let app = router(state);
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header("authorization", "Bearer test-key")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"prompt":"x"}"#.to_string()))
+            .unwrap();
+        let (status, _, _) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let req = HttpRequest::builder()
+            .uri("/v1/media/media_x")
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let req = HttpRequest::builder()
+            .uri("/v1/videos")
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send_raw(app.clone(), req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let req = HttpRequest::builder()
+            .uri("/v1/models/muse-spark-1.3")
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, bytes) = send_raw(app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["id"], "muse-spark-1.3");
+        assert_eq!(json_of(&bytes)["object"], "model");
+
+        // A chat key creates media; no key configured = open surface.
+        let state = ServerState::with_admin_key_scopes(
+            Arc::new(FakeEngine::text("x")),
+            Some("test-key".to_string()),
+            Some("chat"),
+        )
+        .with_media(Arc::new(FakeMediaEngine::default()));
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header("authorization", "Bearer test-key")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"prompt":"x","response_format":"b64_json"}"#.to_string(),
+            ))
+            .unwrap();
+        let (status, _, _) = send_raw(router(state), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send_raw(
+            media_app(),
+            post(
+                "/v1/images/generations",
+                r#"{"prompt":"x","response_format":"b64_json"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // No media engine: creation is 503 media_unavailable, reads of
+        // the empty stores still answer.
+        let app = self::app(FakeEngine::text("x"));
+        for path in ["/v1/images/generations", "/v1/images/edits", "/v1/videos"] {
+            let body = if path.ends_with("edits") {
+                json!({
+                    "prompt": "x",
+                    "image": format!("data:image/png;base64,{}", b64_encode(&fake_png())),
+                })
+                .to_string()
+            } else {
+                r#"{"prompt":"x"}"#.to_string()
+            };
+            let (status, _, bytes) = send_raw(app.clone(), post(path, &body)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(json_of(&bytes)["error"]["code"], "media_unavailable");
+        }
+        let (status, _, bytes) = send_raw(app.clone(), get_req("/v1/videos")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["data"], json!([]));
+
+        // Models list carries both ids; any id resolves to an object
+        // (reference-gateway parity).
+        let (status, _, bytes) = send_raw(app.clone(), get_req("/v1/models")).await;
+        assert_eq!(status, StatusCode::OK);
+        let list = json_of(&bytes);
+        let ids: Vec<&str> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["muse", "muse-spark-1.3"]);
+        for id in ["muse", "muse-spark-1.3", "anything-else"] {
+            let (status, _, bytes) =
+                send_raw(app.clone(), get_req(&format!("/v1/models/{id}"))).await;
+            assert_eq!(status, StatusCode::OK, "{id}");
+            assert_eq!(json_of(&bytes)["id"], id);
+            assert_eq!(json_of(&bytes)["object"], "model");
+        }
+    }
+
+    #[test]
+    fn media_store_evicts_oldest_past_entry_cap() {
+        let store = MediaStore::new();
+        let asset = FakeMediaEngine::default().asset;
+        let first = store.put(&asset);
+        for _ in 0..MEDIA_MAX_ENTRIES {
+            store.put(&asset);
+        }
+        assert!(store.get(&first).is_none());
+        let inner = lock(&store.inner);
+        assert_eq!(inner.entries.len(), MEDIA_MAX_ENTRIES);
+        assert_eq!(inner.total_bytes, MEDIA_MAX_ENTRIES * asset.data.len());
     }
 }

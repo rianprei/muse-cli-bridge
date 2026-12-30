@@ -1013,12 +1013,22 @@ pub fn safe_seq(value: Option<&Value>) -> i64 {
         _ => 0,
     }
 }
-/// Sanitized gateway error detail: " code=<code> message=<message>"
-/// from {"error":{"code":..,"message":..}} bodies, truncated and
-/// control-stripped. Empty when the body carries no usable error.
+/// Percent-encode a wildcard path value segment by segment, preserving
+/// `/` separators (e.g. `fs.raw` `/fs/raw/{*path}` must keep the
+/// workspace path's slashes while still encoding spaces etc.).
+fn encode_path_segments(value: &str) -> String {
+    value
+        .split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
 /// Fill `{placeholder}` path segments from body/query fields (GET
 /// requests carry their fields in the query after request() moves the
 /// body there). Consumed query keys are dropped from the query string.
+/// A `{*name}` wildcard placeholder (matched by key `*name` or `name`)
+/// encodes per segment, preserving `/`; a plain `{name}` placeholder
+/// percent-encodes the whole value, slashes included.
 fn substitute_path_params(
     mut path: String,
     body: Option<&Value>,
@@ -1031,9 +1041,27 @@ fn substitute_path_params(
     for source in [body, query.as_ref()] {
         if let Some(obj) = source.and_then(|v| v.as_object()) {
             for (key, value) in obj {
-                let placeholder = format!("{{{key}}}");
-                if path.contains(&placeholder) {
-                    path = path.replace(&placeholder, &percent_encode(&scalar_string(value)));
+                let raw = scalar_string(value);
+                let mut replaced = false;
+                if let Some(name) = key.strip_prefix('*') {
+                    let placeholder = format!("{{*{name}}}");
+                    if path.contains(&placeholder) {
+                        path = path.replace(&placeholder, &encode_path_segments(&raw));
+                        replaced = true;
+                    }
+                } else {
+                    let placeholder = format!("{{{key}}}");
+                    if path.contains(&placeholder) {
+                        path = path.replace(&placeholder, &percent_encode(&raw));
+                        replaced = true;
+                    }
+                    let wildcard = format!("{{*{key}}}");
+                    if path.contains(&wildcard) {
+                        path = path.replace(&wildcard, &encode_path_segments(&raw));
+                        replaced = true;
+                    }
+                }
+                if replaced {
                     consumed.push(key.clone());
                 }
             }
@@ -1125,6 +1153,9 @@ fn validation_detail(parsed: &Value) -> String {
     }
 }
 
+/// Sanitized gateway error detail: " code=<code> message=<message>"
+/// from {"error":{"code":..,"message":..}} bodies, truncated and
+/// control-stripped. Empty when the body carries no usable error.
 fn gateway_error_detail(raw: &[u8]) -> String {
     let Ok(parsed) = serde_json::from_slice::<Value>(raw) else {
         // Axum-style plain-text deserialize errors (422): surface the
@@ -1166,7 +1197,7 @@ fn json_body(raw: &[u8]) -> Result<Value, String> {
     }
     serde_json::from_slice(raw).map_err(|_| "gateway status=-1".to_string())
 }
-fn history_events(raw: &[u8]) -> Vec<Value> {
+pub(crate) fn history_events(raw: &[u8]) -> Vec<Value> {
     let Ok(parsed) = json_body(raw) else {
         return Vec::new();
     };
@@ -3240,6 +3271,37 @@ mod tests {
             None,
         );
         assert_eq!(path, "/api/chat/t%201/seen");
+        // Plain placeholder: slashes are percent-encoded too.
+        let (path, _) = substitute_path_params(
+            "/api/session/list/{id}".to_string(),
+            None,
+            Some(json!({"id": "a/b c"})),
+        );
+        assert_eq!(path, "/api/session/list/a%2Fb%20c");
+    }
+
+    #[test]
+    fn path_params_wildcard_encodes_per_segment_preserving_slashes() {
+        // fs.raw shape: key "*path" against "/fs/raw/{*path}".
+        let (path, query) = substitute_path_params(
+            "/fs/raw/{*path}".to_string(),
+            None,
+            Some(json!({"*path": "workspace/out/my cat #1.png", "download": 1})),
+        );
+        assert_eq!(path, "/fs/raw/workspace/out/my%20cat%20%231.png");
+        assert_eq!(query, Some(json!({"download": 1})));
+        // Bare key name also matches a wildcard placeholder.
+        let (path, query) = substitute_path_params(
+            "/peer-spaces/{host_muse}/{slug}/{*subpath}".to_string(),
+            None,
+            Some(json!({
+                "host_muse": "m 1",
+                "slug": "s/2",
+                "subpath": "a b/c+d.png"
+            })),
+        );
+        assert_eq!(path, "/peer-spaces/m%201/s%2F2/a%20b/c%2Bd.png");
+        assert_eq!(query, Some(json!({})));
     }
 
     #[test]

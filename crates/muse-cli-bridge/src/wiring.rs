@@ -6,15 +6,21 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use bridge_core::config::{approval_inbox_path, automations_path, event_log_path};
 use bridge_core::models::{
     ChatRequest as CoreChatRequest, ChunkKind as CoreChunkKind, HealthStatus as CoreHealthStatus,
 };
 use bridge_core::{discover_credentials, EventLog as CoreEventLog, Workflow};
-use bridge_protocol::{default_router, OfficialEngine, Router, TuiBridge};
+use bridge_protocol::{
+    default_router, MediaAsset as ProtocolMediaAsset, MediaKind as ProtocolMediaKind,
+    MediaReference as ProtocolMediaReference, MediaRequest as ProtocolMediaRequest, NoiseEngine,
+    OfficialEngine, Router, TuiBridge,
+};
 use bridge_server::{
     AutomationStore, ChatEngine, ChatRequest, Chunk, ChunkKind, ChunkStream, CredentialStatus,
-    EngineError, Health as ServerHealth, HealthStatus as ServerHealthStatus, Hooks, MuseBackend,
+    EngineError, Health as ServerHealth, HealthStatus as ServerHealthStatus, Hooks, MediaAsset,
+    MediaEngine, MediaKind, MediaReference, MediaRequest, MediaResult, MuseBackend, PersonalAgent,
 };
 use futures::StreamExt;
 use serde_json::json;
@@ -83,6 +89,169 @@ pub fn chat_engine() -> Arc<dyn ChatEngine> {
     Arc::new(RouterEngine { router: router() })
 }
 
+/// Noise media generation (ephemeral side chat + workspace harvest in
+/// bridge-protocol) adapted to bridge-server's MediaEngine trait, so
+/// `serve --http` exposes OpenAI images/videos next to chat.
+pub struct NoiseMediaEngine {
+    engine: NoiseEngine,
+}
+
+fn protocol_kind(kind: MediaKind) -> ProtocolMediaKind {
+    match kind {
+        MediaKind::Image => ProtocolMediaKind::Image,
+        MediaKind::Video => ProtocolMediaKind::Video,
+    }
+}
+
+fn server_kind(kind: ProtocolMediaKind) -> MediaKind {
+    match kind {
+        ProtocolMediaKind::Image => MediaKind::Image,
+        ProtocolMediaKind::Video => MediaKind::Video,
+    }
+}
+
+fn server_asset(asset: ProtocolMediaAsset) -> MediaAsset {
+    MediaAsset {
+        kind: server_kind(asset.kind),
+        mime_type: asset.mime_type,
+        filename: asset.filename,
+        data: asset.data,
+        width: asset.width,
+        height: asset.height,
+        duration_ms: asset.duration_ms,
+    }
+}
+
+/// Fixed, secret-free status mapping for media failures: the protocol
+/// layer's error strings never cross the HTTP surface.
+fn media_error(err: &str) -> EngineError {
+    match err {
+        "media_timeout" => EngineError::with_status(504),
+        "media_invalid_request" => EngineError::with_status(400),
+        "media_too_large" => EngineError::with_status(413),
+        _ => EngineError::all_engines_failed(),
+    }
+}
+
+#[async_trait]
+impl MediaEngine for NoiseMediaEngine {
+    async fn generate_media(&self, req: MediaRequest) -> Result<MediaResult, EngineError> {
+        let protocol_req = ProtocolMediaRequest {
+            kind: protocol_kind(req.kind),
+            prompt: req.prompt,
+            size: req.size,
+            seconds: req.seconds,
+            output_format: req.output_format,
+            references: req
+                .references
+                .into_iter()
+                .map(|reference: MediaReference| ProtocolMediaReference {
+                    mime_type: reference.mime_type,
+                    data_base64: reference.data_base64,
+                    filename: reference.filename,
+                })
+                .collect(),
+        };
+        let result = self
+            .engine
+            .generate_media(&protocol_req)
+            .await
+            .map_err(|err| media_error(&err))?;
+        Ok(MediaResult {
+            assets: result.assets.into_iter().map(server_asset).collect(),
+            text: result.text,
+        })
+    }
+}
+
+pub fn media_engine() -> Arc<dyn MediaEngine> {
+    Arc::new(NoiseMediaEngine {
+        engine: NoiseEngine::new(),
+    })
+}
+
+/// Personal-agent surface for the MCP tools: goals/ideas/feed lists and
+/// image/video generation, all over the same Noise engine. Media
+/// results carry base64 bytes plus metadata; nothing is written to disk.
+pub struct NoisePersonalAgent {
+    engine: NoiseEngine,
+}
+
+impl NoisePersonalAgent {
+    async fn generate(
+        &self,
+        kind: MediaKind,
+        prompt: &str,
+    ) -> Result<serde_json::Value, EngineError> {
+        let req = ProtocolMediaRequest {
+            kind: protocol_kind(kind),
+            prompt: prompt.to_string(),
+            size: None,
+            seconds: None,
+            output_format: None,
+            references: Vec::new(),
+        };
+        let result = self
+            .engine
+            .generate_media(&req)
+            .await
+            .map_err(|err| media_error(&err))?;
+        let assets: Vec<serde_json::Value> = result
+            .assets
+            .into_iter()
+            .map(|asset| {
+                json!({
+                    "kind": match asset.kind {
+                        ProtocolMediaKind::Image => "image",
+                        ProtocolMediaKind::Video => "video",
+                    },
+                    "mime_type": asset.mime_type,
+                    "filename": asset.filename,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "duration_ms": asset.duration_ms,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(&asset.data),
+                })
+            })
+            .collect();
+        Ok(json!({ "assets": assets, "text": result.text }))
+    }
+}
+
+#[async_trait]
+impl PersonalAgent for NoisePersonalAgent {
+    async fn read_last(&self) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::unavailable())
+    }
+    async fn goals(&self) -> Result<serde_json::Value, EngineError> {
+        self.engine
+            .goals()
+            .await
+            .map(|items| json!(items))
+            .map_err(|_| EngineError::all_engines_failed())
+    }
+    async fn ideas(&self) -> Result<serde_json::Value, EngineError> {
+        self.engine
+            .ideas()
+            .await
+            .map(|items| json!(items))
+            .map_err(|_| EngineError::all_engines_failed())
+    }
+    async fn feed(&self) -> Result<serde_json::Value, EngineError> {
+        self.engine
+            .feed()
+            .await
+            .map(|items| json!(items))
+            .map_err(|_| EngineError::all_engines_failed())
+    }
+    async fn generate_image(&self, prompt: &str) -> Result<serde_json::Value, EngineError> {
+        self.generate(MediaKind::Image, prompt).await
+    }
+    async fn generate_video(&self, prompt: &str) -> Result<serde_json::Value, EngineError> {
+        self.generate(MediaKind::Video, prompt).await
+    }
+}
+
 pub fn tool_backend() -> Arc<MuseBackend> {
     let credentials = discover_credentials()
         .iter()
@@ -99,6 +268,9 @@ pub fn tool_backend() -> Arc<MuseBackend> {
     Arc::new(
         MuseBackend::new()
             .with_engine(chat_engine())
+            .with_personal(Arc::new(NoisePersonalAgent {
+                engine: NoiseEngine::new(),
+            }))
             .with_credentials(credentials)
             .with_event_log(Arc::new(bridge_server::EventLog::new(event_log_path()))),
     )

@@ -501,7 +501,8 @@ fn cmd_serve(args: ServeArgs) -> i32 {
         eprintln!("error: invalid bind address");
         return 1;
     };
-    let state = bridge_server::ServerState::from_env(wiring::chat_engine());
+    let state = bridge_server::ServerState::from_env(wiring::chat_engine())
+        .with_media(wiring::media_engine());
     match runtime().block_on(bridge_server::serve_http(addr, state)) {
         Ok(()) => 0,
         Err(_) => {
