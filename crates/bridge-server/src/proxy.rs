@@ -121,7 +121,7 @@ impl ProxyOptions {
                 0,
                 600,
             )),
-            max_concurrent: env_u64(MAX_CONCURRENT_ENV, 1, 1, 16) as usize,
+            max_concurrent: env_u64(MAX_CONCURRENT_ENV, 6, 1, 16) as usize,
             flow_log_path,
             flow_max_bytes: DEFAULT_FLOW_MAX_BYTES,
             replay_dir,
@@ -165,6 +165,9 @@ pub struct FlowRecord {
     pub tool_calls: usize,
     pub stream: Option<bool>,
     pub error: Option<String>,
+    /// Client key id that admitted the request (never key material).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 /// Classify an HTTP status into a stable, secret-free error class.
@@ -537,6 +540,7 @@ mod tests {
             tool_calls: 1,
             stream: Some(false),
             error: classify_error(status).map(str::to_string),
+            key_id: None,
         }
     }
 

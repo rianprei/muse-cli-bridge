@@ -9,6 +9,7 @@
 pub mod cdp;
 pub mod methods;
 pub mod msp;
+pub mod native_tools;
 pub mod noise;
 pub mod official;
 pub mod router;
@@ -28,10 +29,8 @@ use bridge_core::Engine;
 /// The three canonical engines wired into a router (noise, cdp, official
 /// ranking is decided by bridge-core route policy).
 pub fn default_router() -> Arc<Router> {
-    let engines: Vec<Arc<dyn Engine>> = vec![
-        Arc::new(NoiseEngine::new()),
-        Arc::new(CdpEngine::new()),
-        Arc::new(OfficialEngine::new()),
-    ];
-    Arc::new(Router::new(engines))
+    let noise = Arc::new(NoiseEngine::new());
+    let engines: Vec<Arc<dyn Engine>> =
+        vec![Arc::new(CdpEngine::new()), Arc::new(OfficialEngine::new())];
+    Arc::new(Router::new(engines).with_noise_engine(noise))
 }
