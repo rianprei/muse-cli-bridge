@@ -11,6 +11,13 @@
 //! No cookie, token or secret value is ever logged, returned in an
 //! error, or placed in a `Health.detail` string. Errors carry only a
 //! fixed code or an HTTP status.
+//!
+//! Session-cookie renewal (see `cookie_refresh.rs`, concept inspired
+//! by yodeput/mused, MIT): a rotated `hatch_sess` arriving via
+//! `Set-Cookie` on any auth response is merged into the in-flight
+//! cookie header and persisted atomically (0600) to the cookie file;
+//! long-running servers also run a ~6h auth/check-only keep-alive
+//! that spends no tokens and never wakes the VM.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -533,10 +540,16 @@ pub struct AuthReport {
     pub hatch_token_status: Option<u16>,
     pub wake_status: Option<u16>,
     pub vm_id_present: bool,
+    /// A rotated `hatch_sess` was captured (and persisted) this run.
+    /// Boolean only: the value itself never enters a report.
+    pub cookie_rotated: bool,
 }
 pub struct NoiseAuth {
     client: reqwest::Client,
     endpoints: AuthEndpoints,
+    /// Where a rotated `hatch_sess` is persisted; `None` = capture
+    /// in-flight only (tests, injected fakes).
+    cookie_path: Option<PathBuf>,
     state: Mutex<AuthState>,
     report: Mutex<AuthReport>,
 }
@@ -545,6 +558,12 @@ impl NoiseAuth {
         Self::with_endpoints(AuthEndpoints::default())
     }
     pub fn with_endpoints(endpoints: AuthEndpoints) -> Self {
+        Self::with_endpoints_and_cookie_path(endpoints, None)
+    }
+    pub fn with_endpoints_and_cookie_path(
+        endpoints: AuthEndpoints,
+        cookie_path: Option<PathBuf>,
+    ) -> Self {
         bridge_core::install_tls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(AUTH_TIMEOUT)
@@ -553,9 +572,64 @@ impl NoiseAuth {
         Self {
             client,
             endpoints,
+            cookie_path,
             state: Mutex::new(AuthState::default()),
             report: Mutex::new(AuthReport::default()),
         }
+    }
+    /// Capture a rotated `hatch_sess` from `Set-Cookie`: merge it into
+    /// the in-flight header and persist it atomically (0600). Returns
+    /// whether a rotation happened. Persistence is best-effort: a
+    /// failed write never fails auth and never logs the value.
+    async fn capture_rotation(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        cookies: &mut String,
+    ) -> bool {
+        let values: Vec<&str> = headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let Some(rotated) = crate::cookie_refresh::rotated_hatch_sess(values) else {
+            return false;
+        };
+        if cookies
+            .split(';')
+            .any(|pair| pair.trim() == format!("hatch_sess={rotated}"))
+        {
+            return false;
+        }
+        *cookies = crate::cookie_refresh::merge_cookie_header(cookies, &rotated);
+        if let Some(path) = &self.cookie_path {
+            let _ = crate::cookie_refresh::persist_rotated_cookie(path, &rotated);
+        }
+        self.report.lock().await.cookie_rotated = true;
+        true
+    }
+    /// One keep-alive tick: `POST /api/auth/check` only — no session
+    /// fetch, no VM wake, no chat turn, zero tokens. Captures and
+    /// persists a rotated cookie when the server issues one.
+    pub async fn refresh_cookie_once(&self) -> Result<bool, String> {
+        let Some(path) = &self.cookie_path else {
+            return Err("cookie_unavailable".into());
+        };
+        let mut cookies = load_cookies(path)?;
+        let resp = self
+            .client
+            .post(&self.endpoints.auth_check)
+            .headers(Self::headers(&cookies, None))
+            .body("")
+            .send()
+            .await
+            .map_err(|_| "auth/check transport".to_string())?;
+        let status = resp.status().as_u16();
+        self.report.lock().await.auth_check_status = Some(status);
+        let rotated = self.capture_rotation(resp.headers(), &mut cookies).await;
+        if status != 200 {
+            return Err(format!("auth/check status={status}"));
+        }
+        Ok(rotated)
     }
     pub async fn report(&self) -> AuthReport {
         self.report.lock().await.clone()
@@ -581,7 +655,7 @@ impl NoiseAuth {
         }
         h
     }
-    async fn fetch_session(&self, cookies: &str) -> Result<String, String> {
+    async fn fetch_session(&self, cookies: &mut String) -> Result<String, String> {
         let resp = self
             .client
             .get(&self.endpoints.session)
@@ -589,6 +663,7 @@ impl NoiseAuth {
             .send()
             .await
             .map_err(|_| "api/session transport".to_string())?;
+        self.capture_rotation(resp.headers(), cookies).await;
         let status = resp.status().as_u16();
         self.report.lock().await.session_status = Some(status);
         if status != 200 {
@@ -607,9 +682,10 @@ impl NoiseAuth {
         Ok(vm_id)
     }
     pub async fn session_vm_id(&self, cookies: &str) -> Result<String, String> {
-        self.fetch_session(cookies).await
+        let mut cookies = cookies.to_string();
+        self.fetch_session(&mut cookies).await
     }
-    async fn ensure_access_token(&self, cookies: &str) -> Result<String, String> {
+    async fn ensure_access_token(&self, cookies: &mut String) -> Result<String, String> {
         if let Some(token) = self.state.lock().await.access_token.clone() {
             return Ok(token);
         }
@@ -621,6 +697,7 @@ impl NoiseAuth {
             .send()
             .await
             .map_err(|_| "auth/check transport".to_string())?;
+        self.capture_rotation(resp.headers(), cookies).await;
         let status = resp.status().as_u16();
         self.report.lock().await.auth_check_status = Some(status);
         if status != 200 {
@@ -639,7 +716,7 @@ impl NoiseAuth {
         self.state.lock().await.access_token = Some(token.clone());
         Ok(token)
     }
-    async fn wake_vm(&self, vm_id: &str, cookies: &str) -> bool {
+    async fn wake_vm(&self, vm_id: &str, cookies: &mut String) -> bool {
         let access_token = {
             let mut state = self.state.lock().await;
             if state.access_token.is_none() || state.wake_count >= MAX_WAKE_ATTEMPTS {
@@ -658,6 +735,7 @@ impl NoiseAuth {
             .await;
         match resp {
             Ok(resp) => {
+                self.capture_rotation(resp.headers(), cookies).await;
                 let status = resp.status().as_u16();
                 self.report.lock().await.wake_status = Some(status);
                 status == 200
@@ -671,6 +749,10 @@ impl NoiseAuth {
         cookies: &str,
         explicit_vm_id: Option<&str>,
     ) -> Result<(String, String), String> {
+        // Owned so a rotation captured mid-sequence is used by the
+        // remaining auth calls instead of the stale cookie.
+        let mut cookies = cookies.to_string();
+        let cookies = &mut cookies;
         let mut vm_id = self.fetch_session(cookies).await?;
         if vm_id.is_empty() {
             let known = known_vm_id(explicit_vm_id);
@@ -698,6 +780,7 @@ impl NoiseAuth {
             .send()
             .await
             .map_err(|_| "hatch/token transport".to_string())?;
+        self.capture_rotation(resp.headers(), cookies).await;
         let status = resp.status().as_u16();
         self.report.lock().await.hatch_token_status = Some(status);
         if status != 200 {
@@ -1852,7 +1935,10 @@ pub struct NoiseClient {
 }
 impl NoiseClient {
     pub fn new(config: NoiseClientConfig) -> Self {
-        let auth = NoiseAuth::with_endpoints(config.endpoints.clone());
+        let auth = NoiseAuth::with_endpoints_and_cookie_path(
+            config.endpoints.clone(),
+            Some(config.cookie_path.clone()),
+        );
         Self {
             config,
             auth,
@@ -1891,11 +1977,16 @@ impl NoiseClient {
         if self.connection.lock().await.is_some() {
             return Ok(());
         }
-        let cookies = load_cookies(&self.config.cookie_path)?;
+        let mut cookies = load_cookies(&self.config.cookie_path)?;
         let (vm_id, hatch_token) = self
             .auth
             .authenticate(&cookies, self.config.vm_id.as_deref())
             .await?;
+        // authenticate may have persisted a rotation; reload so the
+        // wake retries below use the freshest cookie on disk.
+        if let Ok(fresh) = load_cookies(&self.config.cookie_path) {
+            cookies = fresh;
+        }
         let effective_vm = self.config.vm_id.clone().unwrap_or_else(|| vm_id.clone());
         let url = format!(
             "{}?vm_id={}&auth_token={}",
@@ -1911,7 +2002,7 @@ impl NoiseClient {
                     break;
                 }
                 Err(err) if err == "vm_asleep" && delay.is_some() => {
-                    if !self.auth.wake_vm(&vm_id, &cookies).await {
+                    if !self.auth.wake_vm(&vm_id, &mut cookies).await {
                         return Err("vm_asleep".into());
                     }
                     tokio::time::sleep(Duration::from_secs_f64(delay.unwrap_or_default())).await;
@@ -1966,6 +2057,43 @@ impl NoiseClient {
             let _ = conn.ws.close(None).await;
         }
     }
+    /// Auth/check-only cookie keep-alive tick (zero tokens, no wake).
+    pub async fn refresh_cookie_once(&self) -> Result<bool, String> {
+        self.auth.refresh_cookie_once().await
+    }
+}
+
+/// Default cookie file: the discovered `noise` credential, else
+/// `~/.config/muse-cli/cookies.txt` (same resolution as NoiseEngine).
+pub fn default_cookie_path() -> PathBuf {
+    discover_credentials()
+        .into_iter()
+        .find(|c| c.name() == "noise")
+        .map(|c| c.path)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_default()
+                .join(".config/muse-cli/cookies.txt")
+        })
+}
+
+/// Spawn the background cookie keep-alive for long-running servers:
+/// every `MUSE_BRIDGE_COOKIE_REFRESH_HOURS` (default 6h, `0`
+/// disables) one auth/check renews the sliding `hatch_sess`. Silent:
+/// failures keep the previous cookie and log nothing. Returns `None`
+/// when disabled. Must be called inside a tokio runtime.
+pub fn spawn_cookie_keepalive() -> Option<tokio::task::JoinHandle<()>> {
+    let interval = crate::cookie_refresh::refresh_interval_from_env()?;
+    let auth = NoiseAuth::with_endpoints_and_cookie_path(
+        AuthEndpoints::default(),
+        Some(default_cookie_path()),
+    );
+    Some(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let _ = auth.refresh_cookie_once().await;
+        }
+    }))
 }
 impl NoiseClient {
     pub async fn request_raw(
@@ -2135,16 +2263,11 @@ pub struct NoiseEngine {
 }
 impl NoiseEngine {
     pub fn new() -> Self {
-        let cookie_path = discover_credentials()
-            .into_iter()
-            .find(|c| c.name() == "noise")
-            .map(|c| c.path)
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_default()
-                    .join(".config/muse-cli/cookies.txt")
-            });
-        Self::with_config(NoiseClientConfig::new(cookie_path))
+        Self::with_config(NoiseClientConfig::new(default_cookie_path()))
+    }
+    /// Auth/check-only cookie keep-alive tick (zero tokens, no wake).
+    pub async fn refresh_cookie_once(&self) -> Result<bool, String> {
+        self.client.refresh_cookie_once().await
     }
     pub fn with_config(config: NoiseClientConfig) -> Self {
         let cookie_path = config.cookie_path.clone();
@@ -3398,6 +3521,92 @@ mod tests {
         assert!(dedicated.contains("pt-BR"));
         assert!(dedicated.contains("HUD"));
         assert!(dedicated.ends_with("oi"));
+    }
+
+    #[tokio::test]
+    async fn auth_check_rotation_persists_and_merges_in_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Mock auth: auth/check rotates hatch_sess via Set-Cookie; the
+        // later hatch/token call must already carry the fresh value.
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = http.accept().await else {
+                    break;
+                };
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen.lock().unwrap().push(request.clone());
+                    let (body, extra) = if request.contains("/api/session") {
+                        (r#"{"vm_id":"vm-test"}"#, "")
+                    } else if request.contains("/api/auth/check") {
+                        (
+                            r#"{"access_token":"access-test"}"#,
+                            "set-cookie: hatch_sess=rotated-value; Path=/; Max-Age=2592000; HttpOnly\r\n",
+                        )
+                    } else {
+                        (r#"{"token":"hatch-test"}"#, "")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let (_dir, cookie_path) = temp_cookie("other=keep; hatch_sess=stale-value\n");
+        let base = format!("http://{http_addr}");
+        let auth = NoiseAuth::with_endpoints_and_cookie_path(
+            AuthEndpoints {
+                session: format!("{base}/api/session"),
+                auth_check: format!("{base}/api/auth/check"),
+                hatch_token: format!("{base}/api/hatch/token"),
+                wake: format!("{base}/api/hatch/vm/wake"),
+            },
+            Some(cookie_path.clone()),
+        );
+        // Keep-alive tick alone: auth/check only, rotation persisted.
+        assert!(auth.refresh_cookie_once().await.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&cookie_path).unwrap(),
+            "other=keep; hatch_sess=rotated-value\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cookie_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Full authenticate from the stale value: rotation merges
+        // in-flight, so hatch/token carries the fresh cookie.
+        let cookies = "other=keep; hatch_sess=stale-value";
+        let (vm_id, _token) = auth.authenticate(cookies, None).await.unwrap();
+        assert_eq!(vm_id, "vm-test");
+        let requests = seen.lock().unwrap().clone();
+        let hatch_req = requests
+            .iter()
+            .find(|r| r.contains("/api/hatch/token"))
+            .expect("hatch/token called");
+        assert!(
+            hatch_req.contains("hatch_sess=rotated-value"),
+            "{hatch_req}"
+        );
+        assert!(!hatch_req.contains("stale-value"));
+        let report = auth.report().await;
+        assert!(report.cookie_rotated);
+        assert!(!format!("{report:?}").contains("rotated-value"));
     }
 
     #[tokio::test]

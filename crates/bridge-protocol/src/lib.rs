@@ -7,6 +7,7 @@
 //! recorded in docs/rust-parity.md only after a real gateway exchange.
 
 pub mod cdp;
+pub mod cookie_refresh;
 pub mod media;
 pub mod methods;
 pub mod msp;
@@ -18,7 +19,7 @@ pub mod tui_bridge;
 pub use cdp::CdpEngine;
 pub use media::{MediaAsset, MediaKind, MediaReference, MediaRequest, MediaResult};
 pub use methods::METHODS;
-pub use noise::{LiveReport, NoiseClient, NoiseClientConfig, NoiseEngine};
+pub use noise::{spawn_cookie_keepalive, LiveReport, NoiseClient, NoiseClientConfig, NoiseEngine};
 pub use official::OfficialEngine;
 pub use router::Router;
 pub use tui_bridge::TuiBridge;
