@@ -283,6 +283,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-acp-inbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bridge-core"
 version = "0.1.0"
 dependencies = [
@@ -1770,6 +1778,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bridge-acp-inbox",
  "bridge-core",
  "bridge-device",
  "bridge-protocol",

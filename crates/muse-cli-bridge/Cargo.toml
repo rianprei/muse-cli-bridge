@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+bridge-acp-inbox = { path = "../bridge-acp-inbox" }
 bridge-core = { path = "../bridge-core" }
 bridge-device = { path = "../bridge-device" }
 bridge-protocol = { path = "../bridge-protocol" }

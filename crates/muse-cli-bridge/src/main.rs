@@ -75,6 +75,19 @@ enum Command {
         #[command(subcommand)]
         command: KeysCommand,
     },
+    /// ACP agent server over stdio (Zed / JetBrains), real Muse backend
+    Acp(AcpArgs),
+    /// Async agent delegation inbox (lease + idempotency)
+    Inbox {
+        /// Inbox database path (default ~/.config/muse-cli-bridge/inbox.json)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Append-only audit file (ids/kinds only, never payloads)
+        #[arg(long)]
+        audit: Option<PathBuf>,
+        #[command(subcommand)]
+        command: InboxCommand,
+    },
     /// Muse device enrolment, daemon and legacy local state
     Device {
         #[command(subcommand)]
@@ -124,6 +137,71 @@ struct ServeArgs {
     /// Extra arguments for `muse acp` (after `--`)
     #[arg(last = true)]
     passthrough: Vec<String>,
+}
+
+#[derive(Args)]
+struct AcpArgs {
+    /// Permission mode for cwd-confined tools: read-only|ask|auto
+    #[arg(long, default_value = "ask", value_parser = ["read-only", "ask", "auto"])]
+    mode: String,
+    /// Enable `delegate <agent> <key>: <payload>` prompts via this inbox db
+    #[arg(long)]
+    inbox: Option<PathBuf>,
+    /// Agent name used as delegation sender
+    #[arg(long, default_value = "bridge")]
+    agent: String,
+    /// Append-only audit file (ids/kinds only, never prompts/payloads)
+    #[arg(long)]
+    audit: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum InboxCommand {
+    /// Enqueue a delegation (idempotent by --key)
+    Enqueue {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        payload: String,
+    },
+    /// Claim pending messages for an agent under a lease
+    Claim {
+        #[arg(long)]
+        agent: String,
+        #[arg(long, default_value_t = 120)]
+        ttl: u64,
+        #[arg(long, default_value_t = 1)]
+        max: usize,
+    },
+    /// Acknowledge a claimed message (lease token required)
+    Ack {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        token: String,
+    },
+    /// Negatively acknowledge: requeue with backoff / dead-letter
+    Nack {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
+        #[arg(long)]
+        error: Option<String>,
+    },
+    /// List messages (never returns lease tokens)
+    List {
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Queue depth counters
+    Stats,
 }
 
 #[derive(Args)]
@@ -550,6 +628,146 @@ fn cmd_serve(args: ServeArgs) -> i32 {
         Ok(()) => 0,
         Err(_) => {
             eprintln!("error: engine unavailable");
+            1
+        }
+    }
+}
+
+fn default_inbox_db() -> PathBuf {
+    bridge_core::config::config_dir().join("inbox.json")
+}
+
+fn open_inbox(
+    db: Option<PathBuf>,
+    audit: &Option<PathBuf>,
+) -> Result<bridge_acp_inbox::inbox::Inbox, String> {
+    let db = db.unwrap_or_else(default_inbox_db);
+    if let Some(parent) = db.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match audit {
+        Some(path) => bridge_acp_inbox::inbox::Inbox::open_with_audit(
+            &db,
+            std::sync::Arc::new(bridge_acp_inbox::audit::FileAudit::new(path)),
+        ),
+        None => bridge_acp_inbox::inbox::Inbox::open(&db),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// ACP agent server for Zed/JetBrains over stdio, backed by the real
+/// Muse router (never the echo smoke handler). stdout is protocol
+/// frames only.
+fn cmd_acp(args: AcpArgs) -> i32 {
+    use bridge_acp_inbox::acp::{AcpServer, DelegatingHandler, PromptHandler};
+    use bridge_acp_inbox::audit::{AuditSink, FileAudit};
+    use bridge_acp_inbox::tools::PermissionMode;
+    let Some(mode) = PermissionMode::parse(&args.mode) else {
+        eprintln!("error: bad --mode");
+        return 1;
+    };
+    let audit: Option<std::sync::Arc<dyn AuditSink>> = args
+        .audit
+        .as_ref()
+        .map(|path| std::sync::Arc::new(FileAudit::new(path)) as std::sync::Arc<dyn AuditSink>);
+    let handler: Box<dyn PromptHandler> = match &args.inbox {
+        Some(db) => match open_inbox(Some(db.clone()), &args.audit) {
+            Ok(inbox) => Box::new(DelegatingHandler {
+                inner: Box::new(wiring::MusePromptHandler),
+                inbox: std::sync::Arc::new(inbox),
+                self_agent: args.agent.clone(),
+            }),
+            Err(reason) => {
+                eprintln!("error: {reason}");
+                return 1;
+            }
+        },
+        None => Box::new(wiring::MusePromptHandler),
+    };
+    // Cookie keep-alive needs a tokio runtime; ACP itself is sync stdio.
+    std::thread::spawn(|| {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(async {
+                if let Some(handle) = bridge_protocol::spawn_cookie_keepalive() {
+                    let _ = handle.await;
+                }
+            });
+        }
+    });
+    let mut server =
+        AcpServer::new(std::io::stdin(), std::io::stdout(), handler).with_default_mode(mode);
+    if let Some(audit) = audit {
+        server = server.with_audit(audit);
+    }
+    server.run();
+    0
+}
+
+/// Async delegation inbox CLI over the same store the ACP
+/// `delegate ...` prompt writes to. Lease tokens print only on
+/// claim (the claimer needs them); list never returns tokens.
+fn cmd_inbox(db: Option<PathBuf>, audit: Option<PathBuf>, command: InboxCommand) -> i32 {
+    let inbox = match open_inbox(db, &audit) {
+        Ok(inbox) => inbox,
+        Err(reason) => {
+            eprintln!("error: {reason}");
+            return 1;
+        }
+    };
+    let out: Result<Value, String> = (|| {
+        Ok(match command {
+            InboxCommand::Enqueue {
+                from,
+                to,
+                key,
+                payload,
+            } => serde_json::to_value(
+                inbox
+                    .enqueue(&key, &from, &to, &payload)
+                    .map_err(|e| e.to_string())?,
+            )
+            .unwrap_or(Value::Null),
+            InboxCommand::Claim { agent, ttl, max } => {
+                serde_json::to_value(inbox.claim(&agent, ttl, max).map_err(|e| e.to_string())?)
+                    .unwrap_or(Value::Null)
+            }
+            InboxCommand::Ack { id, token } => {
+                inbox.ack(&id, &token).map_err(|e| e.to_string())?;
+                json!({ "ok": true })
+            }
+            InboxCommand::Nack {
+                id,
+                token,
+                delay,
+                error,
+            } => {
+                let status = inbox
+                    .nack(&id, &token, delay, error.as_deref())
+                    .map_err(|e| e.to_string())?;
+                json!({ "ok": true, "status": status })
+            }
+            InboxCommand::List { agent } => json!(inbox
+                .list(agent.as_deref(), None)
+                .iter()
+                .map(|m| json!({
+                    "id": m.id, "from": m.from_agent, "to": m.to_agent,
+                    "status": m.status, "attempts": m.attempts,
+                    "idempotency_key": m.idempotency_key
+                }))
+                .collect::<Vec<_>>()),
+            InboxCommand::Stats => serde_json::to_value(inbox.stats()).unwrap_or(Value::Null),
+        })
+    })();
+    match out {
+        Ok(value) => {
+            println!("{}", json_line(&value));
+            0
+        }
+        Err(reason) => {
+            eprintln!("error: {reason}");
             1
         }
     }
@@ -1219,6 +1437,8 @@ fn run(cli: Cli) -> i32 {
         Command::Automation { command } => cmd_automation(command),
         Command::Bridge => wiring::run_bridge_stdio(),
         Command::Keys { command } => cmd_keys(command),
+        Command::Acp(args) => cmd_acp(args),
+        Command::Inbox { db, audit, command } => cmd_inbox(db, audit, command),
         Command::Device { command } => cmd_device(command),
     }
 }

@@ -325,6 +325,28 @@ Notifications produce no response frame, and frames not labeled
 `"jsonrpc": "2.0"` are rejected with `-32600`. `tool list|call` in the CLI reads
 the same registry, so the two surfaces cannot drift.
 
+### ACP server (Zed / JetBrains) + delegation inbox
+
+`muse-cli-bridge acp [--mode read-only|ask|auto] [--inbox <db>]
+[--audit <file>]` speaks the Agent Client Protocol (JSON-RPC over
+stdio, protocolVersion 1) with the real Muse router as backend —
+shape inspired by yodeput/mused and BrokkAi/muse-acp (MIT/Apache),
+reimplemented in `crates/bridge-acp-inbox`. Tools are confined to the
+session cwd (symlink-escape blocked, 512 KiB caps); `ask` mode routes
+writes/exec through the editor's `session/request_permission`.
+Editor-supplied `mcpServers` are accepted in the handshake but never
+spawned. Zed: `"agent_servers": { "Muse CLI Bridge": { "command":
+"muse-cli-bridge", "args": ["acp", "--mode", "ask"] } }`.
+
+`muse-cli-bridge inbox [--db <path>] enqueue|claim|ack|nack|list|stats`
+is the async agent-delegation queue: idempotent enqueue by key,
+lease-token claim/ack/nack with expiry sweep and dead-letter after
+max attempts, atomic JSON persistence, append-only audit with
+ids/kinds only (payloads/tokens never audited). With `acp --inbox`,
+a prompt `delegate <agent> <idempotency-key>: <payload>` enqueues
+instead of prompting. Default db:
+`~/.config/muse-cli-bridge/inbox.json`.
+
 ## Full command surface
 
 ### The 42 muse.ai commands

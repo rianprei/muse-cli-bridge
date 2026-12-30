@@ -118,7 +118,7 @@ pub struct ServerState {
     /// by default; the binary crate injects real per-account engines.
     panel_accounts: Vec<(String, Arc<dyn ChatEngine>)>,
     /// Optional webhook HMAC secret, memory only, never logged/echoed.
-    webhook_secret: Option<String>,
+    webhook_secret: Option<std::sync::Arc<str>>,
 }
 
 /// Who admitted a request. Carried in extensions; handlers use it to
@@ -241,7 +241,7 @@ impl ServerState {
 
     /// Webhook HMAC secret (memory only; never logged or echoed).
     pub fn with_webhook_secret(mut self, secret: Option<String>) -> Self {
-        self.webhook_secret = secret.filter(|s| !s.is_empty());
+        self.webhook_secret = secret.filter(|s| !s.is_empty()).map(|s| s.into());
         self
     }
 

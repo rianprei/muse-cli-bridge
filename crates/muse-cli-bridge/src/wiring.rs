@@ -446,6 +446,54 @@ pub fn run_pro_tui() -> i32 {
     }
 }
 
+/// Real Muse backend for the ACP server (`muse-cli-bridge acp`):
+/// each editor prompt runs one Noise chat turn, pinned to its ACP
+/// session identity and never allowed into the dedicated brain
+/// session. Deltas stream back as `agent_message_chunk` updates.
+pub struct MusePromptHandler;
+
+impl bridge_acp_inbox::acp::PromptHandler for MusePromptHandler {
+    fn prompt(
+        &mut self,
+        ctx: &mut bridge_acp_inbox::acp::PromptCtx,
+        text: &str,
+    ) -> Result<String, String> {
+        if ctx.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let mut req = CoreChatRequest::user_prompt(text.to_string());
+        req.stream = true;
+        req.user = Some(format!("acp:{}", ctx.session_id));
+        req.dedicated_ok = false;
+        let chunks = collect_chunks(req);
+        if chunks.iter().any(|c| c.kind == CoreChunkKind::Error) {
+            return Err("engine unavailable".to_string());
+        }
+        let mut streamed = String::new();
+        let mut final_text = String::new();
+        for chunk in &chunks {
+            match chunk.kind {
+                CoreChunkKind::TextDelta if !chunk.text.is_empty() => {
+                    ctx.text_chunk(&chunk.text);
+                    streamed.push_str(&chunk.text);
+                }
+                CoreChunkKind::Final if !chunk.text.is_empty() => {
+                    final_text.clone_from(&chunk.text);
+                }
+                _ => {}
+            }
+        }
+        if !streamed.is_empty() {
+            // Already streamed incrementally; nothing more to emit.
+            Ok(String::new())
+        } else if !final_text.is_empty() {
+            Ok(final_text)
+        } else {
+            Err("engine unavailable".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

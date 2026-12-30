@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/bridge-acp-inbox",
   "crates/bridge-core",
   "crates/bridge-device",
   "crates/bridge-protocol",
