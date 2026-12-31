@@ -442,7 +442,7 @@ enum DeviceCommand {
 
 #[derive(Subcommand)]
 enum AutostartCommand {
-    /// Write ~/.config/systemd/user/muse-cli-bridge.service
+    /// Write the autostart entry (systemd user unit; runit on Android)
     Install {
         #[arg(long)]
         json: bool,
@@ -1116,6 +1116,21 @@ fn read_otp_no_echo() -> Option<String> {
     stdin.lock().read_line(&mut line).ok().map(|_| line)
 }
 
+#[cfg(target_os = "android")]
+const AUTOSTART_INSTALL_HINTS: &[&str] = &["sv status \"$PREFIX/var/service/muse-cli-bridge\""];
+#[cfg(not(target_os = "android"))]
+const AUTOSTART_INSTALL_HINTS: &[&str] = &[
+    "systemctl --user daemon-reload",
+    "systemctl --user enable --now muse-cli-bridge.service",
+];
+#[cfg(target_os = "android")]
+const AUTOSTART_REMOVE_HINTS: &[&str] = &[];
+#[cfg(not(target_os = "android"))]
+const AUTOSTART_REMOVE_HINTS: &[&str] = &[
+    "systemctl --user disable --now muse-cli-bridge.service",
+    "systemctl --user daemon-reload",
+];
+
 fn cmd_device(command: DeviceCommand) -> i32 {
     use bridge_device::host;
     match command {
@@ -1300,20 +1315,14 @@ fn cmd_device(command: DeviceCommand) -> i32 {
                         (
                             host::autostart_install(&paths, &executable, &roots),
                             json,
-                            &[
-                                "systemctl --user daemon-reload",
-                                "systemctl --user enable --now muse-cli-bridge.service",
-                            ],
+                            AUTOSTART_INSTALL_HINTS,
                         )
                     }
                     AutostartCommand::Status { json } => (Ok(host::autostart_status()), json, &[]),
                     AutostartCommand::Remove { json } => (
                         host::autostart_remove(),
                         json,
-                        &[
-                            "systemctl --user disable --now muse-cli-bridge.service",
-                            "systemctl --user daemon-reload",
-                        ],
+                        AUTOSTART_REMOVE_HINTS,
                     ),
                 };
             match result {
@@ -2238,8 +2247,19 @@ mod tests {
     fn device_autostart_install_status_remove_isolated_xdg() {
         let dir = temp_dir("autostart");
         let cfg = temp_dir("autostart-cfg");
-        // SAFETY: edition 2021 set_var; only autostart paths read XDG here
-        // and the parallel status assertion is exit-code only.
+        // SAFETY: edition 2021 set_var; only autostart paths read XDG/PREFIX
+        // here and the parallel status assertion is exit-code only.
+        #[cfg(target_os = "android")]
+        let old_home = std::env::var_os("HOME");
+        #[cfg(target_os = "android")]
+        let home = temp_dir("autostart-home");
+        #[cfg(target_os = "android")]
+        {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("PREFIX", &dir);
+            std::fs::create_dir_all(dir.join("var/service")).unwrap();
+        }
+        #[cfg(not(target_os = "android"))]
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         let install = cmd_device(DeviceCommand::Autostart {
             command: AutostartCommand::Install {
@@ -2248,6 +2268,9 @@ mod tests {
                 config_dir: Some(cfg.to_string_lossy().to_string()),
             },
         });
+        #[cfg(target_os = "android")]
+        let unit = dir.join("var/service/muse-cli-bridge/run");
+        #[cfg(not(target_os = "android"))]
         let unit = dir.join("systemd/user/muse-cli-bridge.service");
         let unit_text = std::fs::read_to_string(&unit).unwrap_or_default();
         let status = cmd_device(DeviceCommand::Autostart {
@@ -2257,6 +2280,15 @@ mod tests {
             command: AutostartCommand::Remove { json: true },
         });
         let gone = !unit.exists();
+        #[cfg(target_os = "android")]
+        {
+            std::env::remove_var("PREFIX");
+            match old_home {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         std::env::remove_var("XDG_CONFIG_HOME");
         assert_eq!(install, 0);
         assert!(unit_text.contains("device daemon"), "{unit_text}");
@@ -2265,5 +2297,7 @@ mod tests {
         assert!(gone);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);
+        #[cfg(target_os = "android")]
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

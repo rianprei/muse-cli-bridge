@@ -1,6 +1,7 @@
-//! Clipboard: OSC 52 first, then wl-copy/xclip/xsel, then a private
-//! 0600 fallback file (`muse-tui/src/clipboard.ts`). The copied text is
-//! never logged; failures collapse to a fixed `via` label.
+//! Clipboard: OSC 52 first, then wl-copy/xclip/xsel (termux-clipboard-set
+//! on Android/Termux), then a private 0600 fallback file
+//! (`muse-tui/src/clipboard.ts`). The copied text is never logged;
+//! failures collapse to a fixed `via` label.
 
 use base64::Engine;
 use std::io::Write;
@@ -86,7 +87,9 @@ fn run_tool(argv: &[&str], text: &str) -> bool {
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
-const TOOLS: [(&str, &[&str]); 3] = [
+const TOOLS: [(&str, &[&str]); 4] = [
+    // Android/Termux: Termux:API clipboard; no-arg form reads text on stdin.
+    ("termux-clipboard-set", &["termux-clipboard-set"]),
     ("wl-copy", &["wl-copy"]),
     ("xclip", &["xclip", "-selection", "clipboard"]),
     ("xsel", &["xsel", "--clipboard", "--input"]),

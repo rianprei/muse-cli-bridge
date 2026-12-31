@@ -42,11 +42,33 @@ impl DeviceTools {
             .next()
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
-        json!({"os": pretty, "kernel": kernel, "arch": std::env::consts::ARCH,
+        // Android: /etc/os-release is absent, /proc/{loadavg,uptime,sys} are
+        // denied to untrusted apps. Fall back to getprop/uname/clock_gettime.
+        #[cfg(target_os = "android")]
+        let (pretty, kernel, uptime) = {
+            let pretty = if pretty == "Linux" { android_os_name() } else { pretty };
+            let kernel = if kernel.is_empty() { android_kernel() } else { kernel };
+            let uptime = if uptime == 0.0 { android_uptime() } else { uptime };
+            (pretty, kernel, uptime)
+        };
+        #[allow(unused_mut)]
+        let mut info = json!({"os": pretty, "kernel": kernel, "arch": std::env::consts::ARCH,
             "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             "load": load, "memory_total_bytes": kb("MemTotal:"),
             "memory_available_bytes": kb("MemAvailable:"), "uptime_s": uptime,
-            "workspace": self.primary_root().display().to_string()})
+            "workspace": self.primary_root().display().to_string()});
+        #[cfg(target_os = "android")]
+        {
+            info["android"] = json!({
+                "release": android_prop("ro.build.version.release"),
+                "sdk": android_prop("ro.build.version.sdk").parse::<u32>().unwrap_or(0),
+                "model": android_prop("ro.product.model"),
+                "manufacturer": android_prop("ro.product.manufacturer"),
+                "device": android_prop("ro.product.device"),
+                "prefix": android_prefix().display().to_string(),
+            });
+        }
+        info
     }
 
     pub(crate) fn process_list(&self, p: &Map<String, Value>) -> Value {
@@ -200,6 +222,22 @@ impl DeviceTools {
                 }
             }
         }
+        // Android: `screencap -p <file>` (works when the app holds the
+        // capture permission/root; fails honestly otherwise).
+        #[cfg(target_os = "android")]
+        if which("screencap").is_some() {
+            let argv = ["screencap", "-p", &target];
+            let v = self
+                .run_argv(&argv, &self.primary_root(), Duration::from_secs(30))
+                .await?;
+            if v["ok"].as_bool().unwrap_or(false) {
+                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if bytes > 0 {
+                    return Ok(json!({"path": rel_display(&self.roots_snapshot(), &path),
+                        "bytes": bytes, "backend": "screencap"}));
+                }
+            }
+        }
         err("capture_unavailable")
     }
 
@@ -288,12 +326,105 @@ impl DeviceTools {
 }
 
 pub(crate) fn which(name: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(name);
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand.display().to_string());
+            }
+        }
+    }
+    // Termux's PATH holds only $PREFIX/bin; system tools (getprop, sv,
+    // logcat, screencap, dumpsys, toybox df/uname) live here.
+    #[cfg(target_os = "android")]
+    for dir in ["/system/bin", "/system/xbin", "/vendor/bin"] {
+        let cand = std::path::Path::new(dir).join(name);
         if cand.is_file() {
             return Some(cand.display().to_string());
         }
     }
     None
+}
+
+/// Termux prefix: `$PREFIX` when it is an absolute directory, else the
+/// canonical Termux path. Android-only; Linux never calls it.
+#[cfg(target_os = "android")]
+pub(crate) fn android_prefix() -> std::path::PathBuf {
+    if let Some(prefix) = std::env::var_os("PREFIX") {
+        let path = std::path::PathBuf::from(prefix);
+        if path.is_absolute() && path.is_dir() {
+            return path;
+        }
+    }
+    std::path::PathBuf::from("/data/data/com.termux/files/usr")
+}
+
+#[cfg(target_os = "android")]
+fn android_prop(name: &str) -> String {
+    let Some(getprop) = which("getprop") else {
+        return String::new();
+    };
+    std::process::Command::new(getprop)
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "android")]
+fn android_os_name() -> String {
+    let release = android_prop("ro.build.version.release");
+    let model = android_prop("ro.product.model");
+    match (release.is_empty(), model.is_empty()) {
+        (false, false) => format!("Android {release} ({model})"),
+        (false, true) => format!("Android {release}"),
+        (true, false) => format!("Android ({model})"),
+        (true, true) => "Android".to_string(),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_kernel() -> String {
+    let Some(uname) = which("uname") else {
+        return String::new();
+    };
+    std::process::Command::new(uname)
+        .arg("-r")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Uptime since boot including suspend, via CLOCK_BOOTTIME (bionic has
+/// no readable /proc/uptime for apps).
+#[cfg(target_os = "android")]
+fn android_uptime() -> f64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    const CLOCK_BOOTTIME: i32 = 7;
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: plain libc call with a valid, owned timespec pointer.
+    let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) };
+    if rc == 0 {
+        ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+    } else {
+        0.0
+    }
 }

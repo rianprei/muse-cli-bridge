@@ -49,6 +49,49 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+### Android / Termux
+
+The workspace builds natively on Termux (aarch64, bionic). Two small vendored
+patches are applied through `[patch.crates-io]` in `Cargo.toml`:
+`vendor/termios` and `vendor/serial-unix` (used by `portable-pty`) carry the
+`target_os = "android"` cfg, and `bridge-device`'s abstract-socket notify
+uses `std::os::android::net::SocketAddrExt` on Android.
+
+Device-host commands keep their JSON contracts and bind to Android tools:
+
+| Command | Android backend |
+| --- | --- |
+| `system.info` | `getprop`, `uname -r`, `CLOCK_BOOTTIME`, plus an `android` block |
+| `battery.info` | `termux-battery-status` (falls back to sysfs, then `present:false`) |
+| `disk.info` | toybox `df -P -k`, fstype from `/proc/mounts` |
+| `journal.tail` | `$PREFIX/var/log/sv/<unit>/current` (svlogd), else `logcat -d -t N` |
+| `service.status` / `service.restart` | runit: `sv status|restart $PREFIX/var/service/<unit>` (self-restart refused) |
+| `clipboard.get` / `clipboard.set` | `termux-clipboard-get` / `termux-clipboard-set` |
+| `notify.send` | `termux-notification` when `notify-send` is absent |
+| `window.list` | `dumpsys window` (`mCurrentFocus`/`mFocusedApp`; unavailable for untrusted apps) |
+| `screen.capture` | `screencap -p <file>` (fails honestly without capture permission/root) |
+| TUI clipboard / browser open | `termux-clipboard-set`, `termux-open-url` |
+| automations shell | `/system/bin/sh` |
+
+`device autostart` writes a runit service at
+`$PREFIX/var/service/muse-cli-bridge/` (`run` + `log/run` → `svlogd -tt
+$PREFIX/var/log/sv/muse-cli-bridge`). When runit (`termux-services`) is not
+installed it falls back to `~/.termux/boot/muse-cli-bridge-device.sh`
+(Termux:Boot) with a best-effort `termux-wake-lock`. Status reports
+`manager: "runit" | "termux-boot"`. The optional HTTP server is a separate
+service; keep its directory named `muse-cli-bridge-http` so it does not
+collide with the headless daemon unit.
+
+```bash
+cargo build --release --workspace
+install -m 0755 target/release/muse-cli-bridge "$PREFIX/bin/muse-cli-bridge"
+muse-cli-bridge doctor
+```
+
+Android/Termux lacks systemd, journald, `wmctrl` and GNU `df`; the backends
+above require `termux-api` (Termux:API app) for clipboard, notifications and
+battery, and `termux-services` for runit service control.
+
 ## Check your setup
 
 ```bash

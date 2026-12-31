@@ -23,9 +23,9 @@ use bridge_core::{load_approval_mode_from, ActivityStore, Engine, EventLog, Heal
 use serde_json::{json, Value};
 
 use crate::auth::{valid_node_id, DeviceAuth};
-use crate::framing::{
-    autostart_unit, healthcheck_service_unit, healthcheck_timer_unit, DedupeJournal, DeviceLock,
-};
+#[cfg(not(target_os = "android"))]
+use crate::framing::{autostart_unit, healthcheck_service_unit, healthcheck_timer_unit};
+use crate::framing::{DedupeJournal, DeviceLock};
 use crate::link::{DeviceLink, LinkConfig, RefreshFn, WsTransport};
 use crate::{Approver, DeviceTools};
 
@@ -344,8 +344,15 @@ pub async fn run_daemon(paths: &DevicePaths, options: DaemonOptions) -> Result<(
 }
 
 // -- autostart (device/autostart.py): files only, never systemctl ---------
+//
+// Linux: systemd --user unit + healthcheck timer (unchanged).
+// Android: runit service under $PREFIX/var/service/muse-cli-bridge (the
+// native Termux supervisor, log via svlogd) with a Termux:Boot fallback
+// at ~/.termux/boot/muse-cli-bridge-device.sh when runit is absent.
 
+#[cfg(not(target_os = "android"))]
 pub const SERVICE_NAME: &str = "muse-cli-bridge.service";
+#[cfg(not(target_os = "android"))]
 pub fn autostart_config_home() -> PathBuf {
     if let Ok(override_dir) = std::env::var("XDG_CONFIG_HOME") {
         let path = PathBuf::from(&override_dir);
@@ -355,22 +362,27 @@ pub fn autostart_config_home() -> PathBuf {
     }
     bridge_core::config::home_dir().join(".config")
 }
+#[cfg(not(target_os = "android"))]
 pub fn healthcheck_service_path() -> PathBuf {
     autostart_config_home().join("systemd/user/muse-cli-bridge-healthcheck.service")
 }
+#[cfg(not(target_os = "android"))]
 pub fn healthcheck_timer_path() -> PathBuf {
     autostart_config_home().join("systemd/user/muse-cli-bridge-healthcheck.timer")
 }
+#[cfg(not(target_os = "android"))]
 pub fn autostart_unit_path() -> PathBuf {
     autostart_config_home()
         .join("systemd/user")
         .join(SERVICE_NAME)
 }
+#[cfg(not(target_os = "android"))]
 fn autostart_wanted_path() -> PathBuf {
     autostart_config_home()
         .join("systemd/user/default.target.wants")
         .join(SERVICE_NAME)
 }
+#[cfg(not(target_os = "android"))]
 pub fn autostart_install(
     paths: &DevicePaths,
     executable: &Path,
@@ -425,11 +437,13 @@ pub fn autostart_install(
               "unit": target.display().to_string()}),
     )
 }
+#[cfg(not(target_os = "android"))]
 pub fn autostart_status() -> Value {
     json!({"installed": autostart_unit_path().is_file(), "healthcheck_timer_installed": healthcheck_timer_path().is_file(),
            "enabled": autostart_wanted_path().is_file()
                || autostart_wanted_path().is_symlink()})
 }
+#[cfg(not(target_os = "android"))]
 pub fn autostart_remove() -> Result<Value, &'static str> {
     for path in [
         autostart_unit_path(),
@@ -440,6 +454,207 @@ pub fn autostart_remove() -> Result<Value, &'static str> {
         if path.exists() || path.is_symlink() {
             fs::remove_file(&path).map_err(|_| "unit_remove_failed")?;
         }
+    }
+    Ok(json!({"removed": true}))
+}
+
+// -- Android autostart (runit service, Termux:Boot fallback) -------------
+
+/// `$HOME/.termux/boot/muse-cli-bridge-device.sh` (Termux:Boot runs it at
+/// boot when the add-on is installed; our own shebang/prefix env applies).
+#[cfg(target_os = "android")]
+pub fn boot_script_path() -> PathBuf {
+    bridge_core::config::home_dir()
+        .join(".termux/boot/muse-cli-bridge-device.sh")
+}
+
+/// runit is usable when runit's service tree exists and `sv` is on PATH
+/// (Termux's `termux-services` package provides both).
+#[cfg(target_os = "android")]
+pub(crate) fn runit_available() -> bool {
+    crate::system::android_prefix().join("var/service").is_dir()
+        && crate::system::which("sv").is_some()
+}
+
+#[cfg(target_os = "android")]
+fn write_script(path: &Path, text: &str) -> Result<(), &'static str> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o700)
+        .open(path)
+        .map_err(|_| "unit_write_failed")?;
+    file.set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|_| "unit_write_failed")?;
+    file.write_all(text.as_bytes())
+        .map_err(|_| "unit_write_failed")?;
+    file.sync_all().map_err(|_| "unit_write_failed")
+}
+
+/// Daemon launcher shared by the runit `run` script and the Termux:Boot
+/// fallback. Absolute shebang (Termux sh), explicit HOME/PREFIX/PATH/TMPDIR
+/// so the daemon finds both `$PREFIX/bin` tools and `/system/bin` tools.
+#[cfg(target_os = "android")]
+fn android_daemon_script(executable: &Path, roots: &[PathBuf], for_boot: bool) -> String {
+    let prefix = crate::system::android_prefix();
+    let home = bridge_core::config::home_dir();
+    let q = crate::framing::shlex_quote;
+    let mut script = format!("#!{}/bin/sh\n", prefix.display());
+    if !for_boot {
+        // runit captures stdout/stderr; svlogd reads them from runsv.
+        script.push_str("exec 2>&1\n");
+    }
+    script.push_str(&format!("export HOME={}\n", q(&home.display().to_string())));
+    script.push_str(&format!(
+        "export PREFIX={}\n",
+        q(&prefix.display().to_string())
+    ));
+    script.push_str("export PATH=\"$PREFIX/bin:/system/bin:/system/xbin\"\n");
+    script.push_str("export TMPDIR=\"$PREFIX/tmp\"\n");
+    if for_boot {
+        script.push_str("command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock\n");
+    }
+    let mut argv = vec![
+        q(&executable.display().to_string()),
+        "device".to_string(),
+        "daemon".to_string(),
+    ];
+    for root in roots {
+        argv.push("--workspace".to_string());
+        argv.push(q(&root.display().to_string()));
+    }
+    script.push_str(&format!("exec {}\n", argv.join(" ")));
+    script
+}
+
+#[cfg(target_os = "android")]
+pub fn autostart_install(
+    paths: &DevicePaths,
+    executable: &Path,
+    roots: &[PathBuf],
+) -> Result<Value, &'static str> {
+    if executable.as_os_str().is_empty() {
+        return Err("executable_not_found");
+    }
+    let chosen: Vec<PathBuf> = if roots.is_empty() {
+        load_workspace_roots(paths, &[]).unwrap_or_else(|_| {
+            vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
+        })
+    } else {
+        roots.to_vec()
+    };
+    let prefix = crate::system::android_prefix();
+    let boot = boot_script_path();
+    if runit_available() {
+        let service_root = prefix.join("var/service");
+        let dir = service_root.join(crate::host_cmds::ANDROID_SERVICE_NAME);
+        let log_supervise = dir.join("log");
+        let log_dir = prefix
+            .join("var/log/sv")
+            .join(crate::host_cmds::ANDROID_SERVICE_NAME);
+        for d in [&dir, &log_supervise, &log_dir] {
+            fs::create_dir_all(d).map_err(|_| "unit_write_failed")?;
+            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+        }
+        write_script(
+            &dir.join("run"),
+            &android_daemon_script(executable, &chosen, false),
+        )?;
+        let svlogd = crate::system::which("svlogd")
+            .unwrap_or_else(|| prefix.join("bin/svlogd").display().to_string());
+        let log_script = format!(
+            "#!{}/bin/sh\nexec {} -tt {}\n",
+            prefix.display(),
+            crate::framing::shlex_quote(&svlogd),
+            crate::framing::shlex_quote(&log_dir.display().to_string())
+        );
+        write_script(&log_supervise.join("run"), &log_script)?;
+        // A stale Termux:Boot script would spawn a second daemon.
+        let _ = fs::remove_file(&boot);
+        // runsvdir starts the service when the directory has no `down`.
+        let _ = fs::remove_file(dir.join("down"));
+        return Ok(json!({
+            "installed": true,
+            "enabled": !dir.join("down").exists(),
+            "manager": "runit",
+            "unit": dir.display().to_string(),
+            "healthcheck_timer_installed": false
+        }));
+    }
+    let parent = boot.parent().ok_or("unit_write_failed")?;
+    fs::create_dir_all(parent).map_err(|_| "unit_write_failed")?;
+    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    write_script(&boot, &android_daemon_script(executable, &chosen, true))?;
+    Ok(json!({
+        "installed": true,
+        "enabled": true,
+        "manager": "termux-boot",
+        "unit": boot.display().to_string(),
+        "healthcheck_timer_installed": false
+    }))
+}
+
+#[cfg(target_os = "android")]
+pub fn autostart_status() -> Value {
+    let prefix = crate::system::android_prefix();
+    let dir = prefix
+        .join("var/service")
+        .join(crate::host_cmds::ANDROID_SERVICE_NAME);
+    let boot = boot_script_path();
+    if dir.join("run").is_file() {
+        return json!({
+            "installed": true,
+            "enabled": !dir.join("down").exists(),
+            "manager": "runit",
+            "unit": dir.display().to_string(),
+            "healthcheck_timer_installed": false
+        });
+    }
+    if boot.is_file() {
+        return json!({
+            "installed": true,
+            "enabled": true,
+            "manager": "termux-boot",
+            "unit": boot.display().to_string(),
+            "healthcheck_timer_installed": false
+        });
+    }
+    let runit = runit_available();
+    json!({
+        "installed": false,
+        "enabled": false,
+        "manager": if runit { "runit" } else { "termux-boot" },
+        "unit": if runit {
+            dir.display().to_string()
+        } else {
+            boot.display().to_string()
+        },
+        "healthcheck_timer_installed": false
+    })
+}
+
+#[cfg(target_os = "android")]
+pub fn autostart_remove() -> Result<Value, &'static str> {
+    let prefix = crate::system::android_prefix();
+    let dir = prefix
+        .join("var/service")
+        .join(crate::host_cmds::ANDROID_SERVICE_NAME);
+    if dir.exists() {
+        if let Some(sv) = crate::system::which("sv") {
+            let _ = std::process::Command::new(sv)
+                .args(["-w", "5", "force-stop"])
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        fs::remove_dir_all(&dir).map_err(|_| "unit_remove_failed")?;
+    }
+    let boot = boot_script_path();
+    if boot.exists() || boot.is_symlink() {
+        fs::remove_file(&boot).map_err(|_| "unit_remove_failed")?;
     }
     Ok(json!({"removed": true}))
 }

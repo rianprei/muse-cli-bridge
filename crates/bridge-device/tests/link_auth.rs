@@ -323,18 +323,33 @@ fn host_register_status_autostart_isolated() {
         host::device_register(&paths, true)["status"],
         "already_registered"
     );
-    // Autostart unit text + file lifecycle under an isolated XDG home.
+    // Autostart entry text + file lifecycle under an isolated config/prefix.
+    #[cfg(not(target_os = "android"))]
     let xdg = temp_dir("xdg");
+    #[cfg(not(target_os = "android"))]
     std::env::set_var("XDG_CONFIG_HOME", &xdg);
-    let unit = bridge_device::autostart_unit(
-        &PathBuf::from("/opt/my bridge/bin"),
-        &[PathBuf::from("/home/u/ws dir")],
-    );
-    assert!(unit.contains(
-        "ExecStart='/opt/my bridge/bin' device daemon \
-        --workspace '/home/u/ws dir'"
-    ));
-    assert!(unit.contains("OOMPolicy=continue"));
+    #[cfg(not(target_os = "android"))]
+    {
+        let unit = bridge_device::autostart_unit(
+            &PathBuf::from("/opt/my bridge/bin"),
+            &[PathBuf::from("/home/u/ws dir")],
+        );
+        assert!(unit.contains(
+            "ExecStart='/opt/my bridge/bin' device daemon \
+            --workspace '/home/u/ws dir'"
+        ));
+        assert!(unit.contains("OOMPolicy=continue"));
+    }
+    #[cfg(target_os = "android")]
+    let (prefix, home, old_home) = {
+        let prefix = temp_dir("prefix");
+        std::fs::create_dir_all(prefix.join("var/service")).unwrap();
+        let home = temp_dir("home");
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("PREFIX", &prefix);
+        (prefix, home, old_home)
+    };
     let installed = host::autostart_install(
         &paths,
         &PathBuf::from("/usr/bin/muse-cli-bridge"),
@@ -342,9 +357,30 @@ fn host_register_status_autostart_isolated() {
     )
     .unwrap();
     assert_eq!(installed["installed"], true);
+    #[cfg(target_os = "android")]
+    {
+        assert_eq!(installed["manager"], "runit");
+        let service = PathBuf::from(installed["unit"].as_str().unwrap());
+        let text = std::fs::read_to_string(service.join("run")).unwrap();
+        assert!(text.contains("device daemon"), "{text}");
+        assert!(text.contains("--workspace"), "{text}");
+        let log_run = service.join("log/run");
+        assert!(std::fs::read_to_string(log_run).unwrap().contains("svlogd"));
+    }
     assert_eq!(host::autostart_status()["installed"], true);
     assert_eq!(host::autostart_remove().unwrap()["removed"], true);
     assert_eq!(host::autostart_status()["installed"], false);
+    #[cfg(target_os = "android")]
+    {
+        std::env::remove_var("PREFIX");
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&prefix);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+    #[cfg(not(target_os = "android"))]
     std::env::remove_var("XDG_CONFIG_HOME");
 }
 

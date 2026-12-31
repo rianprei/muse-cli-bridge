@@ -55,3 +55,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+termios = { path = "vendor/termios" }
+serial-unix = { path = "vendor/serial-unix" }

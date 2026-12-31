@@ -370,9 +370,16 @@ impl DeviceTools {
         cwd: &Path,
         timeout: Duration,
     ) -> TResult<Value> {
+        // Resolve bare program names through `which` (PATH + /system/bin on
+        // Android) so system tools work when PATH is Termux-only.
+        let program = if argv[0].contains('/') {
+            argv[0].to_string()
+        } else {
+            super::system::which(argv[0]).unwrap_or_else(|| argv[0].to_string())
+        };
         let out = tokio::time::timeout(
             timeout,
-            tokio::process::Command::new(argv[0])
+            tokio::process::Command::new(program)
                 .args(&argv[1..])
                 .current_dir(cwd)
                 .env("GIT_CONFIG_NOSYSTEM", "1")

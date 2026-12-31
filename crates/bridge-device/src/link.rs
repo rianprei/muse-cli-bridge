@@ -62,7 +62,10 @@ fn sd_notify(state: &str) {
     use std::os::unix::net::UnixDatagram;
     if let Ok(sock) = UnixDatagram::unbound() {
         if let Some(abstract_name) = address.strip_prefix('@') {
+            #[cfg(target_os = "linux")]
             use std::os::linux::net::SocketAddrExt;
+            #[cfg(target_os = "android")]
+            use std::os::android::net::SocketAddrExt;
             use std::os::unix::net::SocketAddr;
             if let Ok(addr) = SocketAddr::from_abstract_name(abstract_name) {
                 let _ = sock.send_to_addr(state.as_bytes(), &addr);

@@ -1676,19 +1676,37 @@ impl Controller {
             let mut c = std::process::Command::new("cmd");
             c.args(["/c", "start", "", url]);
             c
+        } else if cfg!(target_os = "android") {
+            // Termux:API browser bridge; no xdg-open on Android.
+            let mut c = std::process::Command::new("termux-open-url");
+            c.arg(url);
+            c
         } else {
             let mut c = std::process::Command::new("xdg-open");
             c.arg(url);
             c
         };
-        match command
+        let launched = match command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            Ok(_) => self.toast("Opened in your browser", ToastLevel::Info),
-            Err(_) => self.toast("Couldn't open a browser.", ToastLevel::Error),
+            Ok(_) => true,
+            // Termux without the Termux:API package: try xdg-open (X11).
+            Err(_) if cfg!(target_os = "android") => std::process::Command::new("xdg-open")
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok(),
+            Err(_) => false,
+        };
+        if launched {
+            self.toast("Opened in your browser", ToastLevel::Info);
+        } else {
+            self.toast("Couldn't open a browser.", ToastLevel::Error);
         }
     }
 

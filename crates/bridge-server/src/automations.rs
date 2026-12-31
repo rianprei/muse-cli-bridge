@@ -266,11 +266,21 @@ fn kill_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Real execution: `/bin/sh -c <command>`, all stdio discarded so
+/// Shell used for automation commands: `/bin/sh` on Unix, the Android
+/// system shell on Termux (there is no `/bin/sh` there).
+fn shell_path() -> &'static str {
+    if cfg!(target_os = "android") {
+        "/system/bin/sh"
+    } else {
+        "/bin/sh"
+    }
+}
+
+/// Real execution: shell -c <command>, all stdio discarded so
 /// child output (which may echo secrets) reaches neither results nor
 /// logs. Success is exit status 0 within `timeout`.
 fn run_shell(command: &str, timeout: Duration) -> Result<(), AutomationError> {
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = Command::new(shell_path());
     cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::null())

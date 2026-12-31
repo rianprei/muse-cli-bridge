@@ -786,7 +786,7 @@ impl DeviceTools {
             "service.restart" => self.service_restart(p).await,
             "journal.tail" => self.journal_tail(p).await,
             "disk.info" => self.disk_info(p).await,
-            "battery.info" => Ok(self.battery_info()),
+            "battery.info" => self.battery_info().await,
             "window.list" => self.window_list().await,
             "docker.list" => self.docker_list(p).await,
             _ => err("unknown_command"),
